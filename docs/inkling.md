@@ -171,9 +171,16 @@ On a GPU, the CUDA build (`CUDA=1`) or the Vulkan one (`VK=1`, `COLI_VULKAN=1`):
   frame, and with `COLI_CUDA_CHAIN=1` for the Small, where it measured no faster:
   [cuda.md](cuda.md#inkling-2-on-cuda-inkling2_cuchainh)).
 - the RAM cache's pinned experts that the tier holds go back to its LRU after the warm start,
-  so that RAM and VRAM hold different experts. The tier's host pool is off for Inkling-2
-  (`COLI_VK_TIER_HOST=1` turns it on): the RAM it takes from the expert cache cost more than
-  the device gained (numbers below).
+  so that RAM and VRAM hold different experts. On CUDA the tier's host pool is off for
+  Inkling-2 (`COLI_VK_TIER_HOST=1` turns it on): the RAM it takes from the expert cache cost
+  more than the device gained (numbers below). On Vulkan it is on where it holds every expert
+  the device leaves, and off where it would take RAM from the expert cache: then the dense
+  chain runs every layer's experts in its frame, where a layer of which the card lacks one
+  expert ends the frame for the host. Its blocks are the driver's (`COLI_VK_HOST_POOL_IMPORT=0`,
+  the default for Inkling-2): SiTU has no hybrid steps, so the CPU never reads them, and the
+  card read imported pages at a third of the speed. Inkling-2-Mini UD-Q4_K_XL on an RX 9060 XT
+  16 GB (2464 of its 3072 experts on the card, 608 in the pool):
+  [experiment](experiments/ink2-vk-host-pool-2026-11-27/).
 - a build with both backends runs Inkling-2 on Vulkan, as it runs Inkling (`COLI_VULKAN=0`
   keeps CUDA): measured ahead below.
 - on a Mac, `INK2_METAL=1` beside `COLI_METAL=1` sends the int4 g64 container's routed experts

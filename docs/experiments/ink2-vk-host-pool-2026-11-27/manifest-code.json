@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "hypothesis": "On Vulkan, Inkling-2 with a model larger than the card ends the dense chain's frame for the host at every layer of which the card lacks an expert; a host pool that holds every expert the card leaves (the partial pool sized by its largest room, its blocks the driver's memory) lets every layer run its experts in the frame",
+  "commit": "ab98f29f8acef3a48dc37838c3d896c9acc9b908",
+  "model": "unsloth Inkling-2-Mini UD-Q4_K_XL GGUF (2464 of its 3072 experts on the card)",
+  "command": "make -C c inkling VK=1 in both trees; ab.sh: a fresh coli serve --ctx 24576 at default settings per run on a fresh copy of one .coli_usage history, a warm-up, the code answer, then the 8K needle; dev and the change interleaved, three rounds",
+  "prompt_hash": "755b7b1d52cf3c08ce479f0694aa3ee0572856ae40fd767ab7deba9f861498ec",
+  "hardware": {
+    "cpu": "AMD Ryzen 7 7800X3D, 8 cores / 16 threads (OMP_NUM_THREADS=8)",
+    "ram": "32 GB DDR5",
+    "storage": "ZFS on LUKS2 over two NVMe SSDs",
+    "os": "NixOS, Linux 7.2.9, gcc 16.2.0, Mesa 26.2.5 RADV, AMD Radeon RX 9060 XT 16 GB at PCIe 4.0 x16"
+  },
+  "warmup_runs": 1,
+  "changed_variables": [
+    "engine_build"
+  ],
+  "baseline": {
+    "config": {
+      "model": "unsloth Inkling-2-Mini UD-Q4_K_XL GGUF (2464 of its 3072 experts on the card)",
+      "COLI_VULKAN": "1",
+      "COLI_VK_STAGED": "1",
+      "COLI_PREFIX_STORE": "0",
+      "ctx": 24576,
+      "request": "a 512-token code answer, greedy",
+      "engine_build": "dev ab98f29f (the host pool off for Inkling-2)"
+    },
+    "samples": {
+      "tok_s": [
+        12.34,
+        11.61,
+        13.48
+      ]
+    },
+    "median_tok_s": 12.34,
+    "quality": {
+      "method": "dev as it is: the needle 5/5 in each run",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/ink2-vk-host-pool-2026-11-27/raw.txt",
+      "sha256": "cfc9af6e7100a5bd5be13242d988400d3fdba5d7ab58a476baa4db13d664732b"
+    }
+  },
+  "trial": {
+    "config": {
+      "model": "unsloth Inkling-2-Mini UD-Q4_K_XL GGUF (2464 of its 3072 experts on the card)",
+      "COLI_VULKAN": "1",
+      "COLI_VK_STAGED": "1",
+      "COLI_PREFIX_STORE": "0",
+      "ctx": 24576,
+      "request": "a 512-token code answer, greedy",
+      "engine_build": "ab98f29f + this change (608 experts in the host pool)"
+    },
+    "samples": {
+      "tok_s": [
+        31.89,
+        31.93,
+        31.91
+      ]
+    },
+    "median_tok_s": 31.91,
+    "quality": {
+      "method": "the needle 5/5 in each run; Q4's texts the same in all three runs (dev's differ run to run); on UD-Q3_K_XL, where every expert fits the card and no pool is made, the greedy code and needle texts byte-identical to dev's; tests/test_vk_tier and the Inkling tests pass",
+      "passed": true
+    },
+    "evidence": {
+      "uri": "docs/experiments/ink2-vk-host-pool-2026-11-27/raw.txt",
+      "sha256": "cfc9af6e7100a5bd5be13242d988400d3fdba5d7ab58a476baa4db13d664732b"
+    }
+  },
+  "outcome": "improvement"
+}

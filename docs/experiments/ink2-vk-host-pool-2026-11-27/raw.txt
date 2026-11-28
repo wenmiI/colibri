@@ -1,0 +1,41 @@
+# ab.sh (rounds 1-2, Q3 once) and its third round: <tag> code <decode tok/s> <tokens> | needle <prompt> <prefill s> <decode tok/s> <tokens> <score of 5> | lowest MemAvailable | the pool
+ab2-q4-dev-r1 code_tok_s,tokens: 12.34 512 | needle prompt,prefill_s,decode_tok_s,tokens,score: 8021 111.24 10.28 724 5 | memlo 4777 MiB | host pool off, the RAM to the expert cache 
+ab2-q4-fix-r1 code_tok_s,tokens: 31.89 512 | needle prompt,prefill_s,decode_tok_s,tokens,score: 8021 110.35 20.38 580 5 | memlo 4385 MiB | host pool on, 608 experts in 3.50 GiB
+ab2-q4-dev-r2 code_tok_s,tokens: 11.61 512 | needle prompt,prefill_s,decode_tok_s,tokens,score: 8021 111.61 9.76 750 5 | memlo 2506 MiB | host pool off, the RAM to the expert cache 
+ab2-q4-fix-r2 code_tok_s,tokens: 31.93 512 | needle prompt,prefill_s,decode_tok_s,tokens,score: 8021 109.82 20.39 580 5 | memlo 4804 MiB | host pool on, 608 experts in 4.25 GiB
+ab2-q3-dev code_tok_s,tokens: 41.85 512 | needle prompt,prefill_s,decode_tok_s,tokens,score: 8021 108.97 23.73 470 5 | memlo 8556 MiB | host pool off, the RAM to the expert cache 
+ab2-q3-fix code_tok_s,tokens: 41.84 512 | needle prompt,prefill_s,decode_tok_s,tokens,score: 8021 108.55 23.74 470 5 | memlo 8045 MiB | no pool
+done 20:33:57
+ab2-q4-dev-r3 code_tok_s,tokens: 13.48 512 | needle prompt,prefill_s,decode_tok_s,tokens,score: 8021 112.33 11.17 758 5 | memlo 5956 MiB | host pool off, the RAM to the expert cache 
+ab2-q4-fix-r3 code_tok_s,tokens: 31.91 512 | needle prompt,prefill_s,decode_tok_s,tokens,score: 8021 110.02 20.38 580 5 | memlo 4090 MiB | host pool on, 608 experts in 3.50 GiB
+done 20:44:43
+
+# matrix.sh: Q4, a 256-token code answer; the pool on with the process's imported pages, with the driver's memory, with the driver's and the SiTU hybrid steps of a local build (not in this change), and dev's binary (no sizing fix) with the driver's
+m-import1 |  code: prefill 2.9 s, decode 10.44 tok/s over 256 | failed 0 | 267 forwards, 3542 frames
+m-import0 |  code: prefill 0.96 s, decode 32.48 tok/s over 256 | failed 0 | 267 forwards, 3542 frames
+m-import0-hyb |  code: prefill 0.79 s, decode 21.53 tok/s over 256 | failed 0 | 267 forwards, 9902 frames
+m-dev-import0 |  code: prefill 0.95 s, decode 19.62 tok/s over 256 | failed 59 | 267 forwards, 9548 frames
+done 20:10:27
+
+--- ab2-q4-dev-r1: the tier, the pool and the chain
+[inkling] RAM plan: 36 expert cache slots/layer; --cap overrides
+[VK] tier inkling: Inkling-2 keeps the host pool off, the RAM to the expert cache (COLI_VK_TIER_HOST=1 turns it on)
+[VK] tier inkling: on, AMD Radeon RX 9060 XT (RADV GFX1200), budget 12.15 GiB = 2464 experts of 4.9 MiB (fmt 140, down fmt 140; 4 layers in 1 form other than most layers', every expert in a room of its own form's size (2 sizes)), device memory, own queue, up to 16 promotions per token, balanced against the CPU, streaming cold experts of prompt steps through 64 slots
+[VK] tier inkling turn: device 3539465 of 3591168 routed experts (98.6%; this turn 3326954 of 3358080) | CPU RAM hits 50069, disk loads 3982 | resident 2464 (budget 2464, 11.53 GiB of 12.15 GiB, 49 blocks, frag 0.82) | uploads 4054 (20.26 GiB, 2464 warm), evictions 1590, skipped 0 queue + 0 rate, failed 0 | device 32938.2 ms, CPU share 50322.8 ms, waited 22925.9 ms (30% of device time hidden) | balance: device share 0.56, 36185 rows handed to the CPU | exclusive: 1246 RAM copies of device experts given up first | stream: 288 steps, 2163 cold experts (11.25 GiB, 0.92 GB/s) and 331314 rows streamed in 1082 sub-batches, prefetched 1996 (1811 used), 1171 cold experts (4900 rows) kept on the CPU
+[VK] inkling2 chain: 1251 forwards, 63030 frames (2783813 ops, 861939 matmuls, 3856 tiled GEMM), 123020.8 ms waiting for the device, 83856.3 ms of routed experts on the host, 0 layer steps' experts in the frame, 2023.7 MiB on the device
+
+--- ab2-q4-fix-r1: the tier, the pool and the chain
+[inkling] RAM plan: 36 expert cache slots/layer; --cap overrides
+[VK] tier inkling: on, AMD Radeon RX 9060 XT (RADV GFX1200), budget 12.15 GiB = 2464 experts of 4.9 MiB (fmt 140, down fmt 140; 4 layers in 1 form other than most layers', every expert in a room of its own form's size (2 sizes)), device memory, own queue, up to 16 promotions per token, balanced against the CPU, streaming cold experts of prompt steps through 64 slots
+[VK] tier inkling: host pool on, 608 experts in 3.50 GiB of system RAM the device reads over PCIe (the 608 its memory leaves; 1.81 GiB of RAM left for the KV and state the engine allocates later; COLI_VK_TIER_HOST=0 off, COLI_VK_TIER_HOST_GB sets it)
+[VK] tier inkling turn: device 10752 of 10752 routed experts (100.0%; this turn 10752 of 10752) | CPU RAM hits 0, disk loads 0 | resident 2464 (budget 2464, 11.89 GiB of 12.15 GiB, 48 blocks, frag 0.25) | uploads 3072 (14.71 GiB, 3072 warm), evictions 0, skipped 0 queue + 0 rate, failed 0 | device 416.0 ms, CPU share 0.0 ms, waited 422.0 ms (0% of device time hidden) | balance: device share 1.00, 0 rows handed to the CPU | in the dense chain: 3840 routed experts with no host step | exclusive: 0 RAM copies of device experts given up first | stream: 48 steps, 0 cold experts (0.0 KiB, 0.00 GB/s) 
+[VK] tier inkling turn: device 233088 of 233088 routed experts (100.0%; this turn 222336 of 222336) | CPU RAM hits 0, disk loads 0 | resident 2464 (budget 2464, 11.89 GiB of 12.15 GiB, 48 blocks, frag 0.25) | uploads 3072 (14.71 GiB, 3072 warm), evictions 0, skipped 0 queue + 0 rate, failed 0 | device 1166.1 ms, CPU share 0.1 ms, waited 1181.9 ms (0% of device time hidden) | balance: device share 1.00, 0 rows handed to the CPU | in the dense chain: 200064 routed experts with no host step | exclusive: 0 RAM copies of device experts given up first | stream: 96 steps, 0 cold experts (0.0 KiB, 0.0
+[VK] tier inkling turn: device 3535872 of 3535872 routed experts (100.0%; this turn 3302784 of 3302784) | CPU RAM hits 0, disk loads 0 | resident 2464 (budget 2464, 11.89 GiB of 12.15 GiB, 48 blocks, frag 0.25) | uploads 3072 (14.71 GiB, 3072 warm), evictions 0, skipped 0 queue + 0 rate, failed 0 | device 17398.1 ms, CPU share 3.4 ms, waited 16260.4 ms (7% of device time hidden) | balance: device share 1.00, 0 rows handed to the CPU | in the dense chain: 422784 routed experts with no host step | exclusive: 0 RAM copies of device experts given up first | stream: 288 steps, 0 cold experts (0.0 K
+[VK] tier inkling turn: device 3535872 of 3535872 routed experts (100.0%; this turn 3302784 of 3302784) | CPU RAM hits 0, disk loads 0 | resident 2464 (budget 2464, 11.89 GiB of 12.15 GiB, 48 blocks, frag 0.25) | uploads 3072 (14.71 GiB, 3072 warm), evictions 0, skipped 0 queue + 0 rate, failed 0 | device 17398.1 ms, CPU share 3.4 ms, waited 16260.4 ms (7% of device time hidden) | balance: device share 1.00, 0 rows handed to the CPU | in the dense chain: 422784 routed experts with no host step | exclusive: 0 RAM copies of device experts given up first | stream: 288 steps, 0 cold experts (0.0 KiB, 0.00 GB/s) and 0 rows streamed in 1090 sub-batches, prefetched 0 (0 used), 0 cold experts (0 rows) kept on the CPU, 3633 host pool experts copied into the slots (18.78 GiB) | host pool: resident 608 (budget 608, 3.33 GiB of 3.50 GiB); of the chain's routed experts 90.9% in the device's memory, 90.9% of a decode step's
+[VK] inkling2 chain: 1107 forwards, 15241 frames (2674517 ops, 762723 matmuls, 3856 tiled GEMM), 129315.9 ms waiting for the device, 23647.6 ms of routed experts on the host, 52848 layer steps' experts in the frame, 2020.5 MiB on the device
+
+# greedy text md5 (reasoning + answer)
+Q3 dev: code 57493103, needle 32b56f25
+Q3 fix: code 57493103, needle 32b56f25
+Q4 dev: code a63d8ed0 793adb86 793adb86, needle 33aa2715 e0bddf6d 9ba0f5e9
+Q4 fix: code 793adb86 793adb86 793adb86, needle e3bd68cd e3bd68cd e3bd68cd

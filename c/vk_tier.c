@@ -2886,6 +2886,20 @@ static size_t tier_expert_bytes_at(size_t a) {
     for (int l = 0; l < T.main_layers; l++) sum += room[T.lcls[l]];
     return T.main_layers ? (size_t)((sum + (unsigned long long)T.main_layers - 1) / (unsigned long long)T.main_layers) : room[0];
 }
+/* the largest of those rooms (a host pool short of every expert holds the ones the device
+ * leaves, whichever classes they are: host_init) */
+static size_t tier_room_max_at(size_t a) {
+    size_t mx = 0;
+    for (int c = 0; c < T.ncls; c++) {
+        size_t r = 0;
+        for (int k = 0; k < 3; k++) {
+            size_t w = T.pad_w[c][k == 2], sc = T.pad_s[c][k == 2];
+            r += (w + a - 1) / a * a + (sc + a - 1) / a * a;
+        }
+        if (r > mx) mx = r;
+    }
+    return mx;
+}
 
 /* A prompt chunk's staging (VktConfig.stage, vk_dmoe.h) takes one layer's host pool experts at a time,
  * each at its own form's size, so its share of them is sized per expert as the rooms were before
@@ -3070,6 +3084,12 @@ static void host_init(long long all) {
      * the pool's room and the pool's bytes out of them (ram_given); an engine that cannot lower
      * them keeps ram_reserve, and the pool takes what is left. */
     size_t given = 0;
+    if (fit < left && T.c.host_whole && !(e && *e) && !(g && *g)) {
+        fprintf(stderr, VKT_TAG " tier %s: host pool off: it would hold %lld of the %lld experts the device leaves, the rest "
+                        "from the RAM it would take from the engine's cache (COLI_VK_TIER_HOST=1 turns it on)\n",
+                T.engine, fit, left);
+        return;
+    }
     if (fit < left && !(g && *g)) {
         /* the caches' least out of the RAM's share (want + cut): what the heap cut off is RAM
          * beside the pool already */
@@ -3088,6 +3108,17 @@ static void host_init(long long all) {
     long long per = T.h_exact ? (long long)((blk - T.h_max) / T.h_bytes + 1) : (long long)(blk / T.exp_bytes), nb = (held + per - 1) / per;
     size_t lim = (size_t)nb * blk;
     if (held < per) lim = (size_t)held * (T.h_exact ? T.h_bytes : T.exp_bytes) + (T.h_exact ? T.h_max : 0) + 4096;
+    /* Short of every expert, the pool holds the ones the device leaves whichever forms they are,
+     * and with forms by layer those need not be the average's: its limit counts them in the
+     * largest room, as far as the RAM it was sized from goes (its blocks come as experts do).
+     * Inkling-2-Mini UD-Q4_K_XL on a 16 GB card: 608 in 3.00 GiB by the average, and 50-59 of
+     * its four layers of other types refused, so those layers never ran their experts in the
+     * dense chain's frame (19.6 tok/s against 32.5 with every one of them in the pool). */
+    if (!T.h_exact && T.per_layer) {
+        double wl = (double)held * (double)tier_room_max_at(coli_vk_buffer_alignment());
+        if (wl > want) wl = want;
+        if (wl > (double)lim) lim = ((size_t)wl + blk - 1) / blk * blk;
+    }
     coli_vk_tier_pool_limit_dev(2, lim);
     T.dmax[2] = (int)fit; T.max_resident += (int)fit; T.h_budget = lim;
     T.promote_rate = T.full ? rate : 0;
