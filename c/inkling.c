@@ -4223,12 +4223,26 @@ static void generate_stream(Model *m, Tok *T, const char *prompt, int n_new,
                 m->audio_norm ? "" : " — snapshot has no audio tensors (audio.safetensors)");
         free(ids); return;
     }
-    kv_alloc(m, np + n_new + 8);
+    /* INK2_DECODE_BENCH=N: the decode N positions into a conversation, without the prefill that would make
+     * them (its speed at that length; the text means nothing): the cache's first N positions zeros, the
+     * prompt at N. COLI_KV_FILE keeps a long cache's zeros out of RAM (a mapped file's pages are zeros). */
+    const char *dbe = getenv("INK2_DECODE_BENCH");
+    const int base = dbe && atoi(dbe) > 0 ? atoi(dbe) : 0;
+    kv_alloc(m, base + np + n_new + 8);
+    if (base) {
+        for (int i = 0; i < c->n_state; i++) {
+            if (ink_kv_in_file(c, i, m->max_t)) continue;
+            const size_t n = (size_t)L_KV(c, i) * (size_t)kv_ring_rows(c, i, m->max_t) * (size_t)L_HD(c, i) * sizeof(float);
+            memset(m->K[i], 0, n); memset(m->V[i], 0, n);
+        }
+        m->kv_len = base;
+        fprintf(stderr, "[bench] INK2_DECODE_BENCH: the prompt at position %d, after %d positions of zeros\n", base, base);
+    }
     printf("[%d prompt tokens%s] %s", np, naud ? " incl. audio" : "", naud ? "" : prompt);
     fflush(stdout);
     double t0 = now_s(), t1 = 0;
-    float *logit = step_mm(m, ids, np, 0, NULL, dmel, naud);
-    int len = np;
+    float *logit = step_mm(m, ids, np, base, NULL, dmel, naud);
+    int len = base + np;
     char buf[512];
     if (m->mtp && n_new > 0) {   /* INK2_MTP: the drafter's blocks the target keeps (inkling2_mtp.h) */
         int blk[INK2M_MAXB], nblk = 1, fed = np, s = 0, stop = 0;
@@ -4265,7 +4279,7 @@ static void generate_stream(Model *m, Tok *T, const char *prompt, int n_new,
         logit = step(m, &one, 1, len - 1, NULL);
     }
     double dt = now_s() - t1;
-    int gen = len - np;
+    int gen = len - np - base;
     printf("\n[prefill %.1fs | %d tokens in %.1fs = %.2f tok/s | RSS %.1f GB]\n",
            t1 - t0, gen, dt, gen > 1 ? (gen-1)/dt : 0.0, rss_gb());
     /* One line, every engine, one format: `coli tune` sweeps scheduling knobs and
