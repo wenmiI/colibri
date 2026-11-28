@@ -444,9 +444,21 @@ int  vkc_relattn_tile_rows(int rows);
  * vkc_copy_regions_h puts them into such a ring. _ready: 1 when the device takes it. */
 int  vkc_relattn_kv16(int on);
 int  vkc_relattn_kv16_ready(void);
+/* The rings' K and V in int8 (KV8, before KV16 where both are set): a row's hd codes, then a float
+ * scale a row after every row's codes, at word sbase = KVH * cap * hd / 4 of the buffer (k_off and
+ * v_off 0); a value is its code times its row's scale (kv8.h packs them on the host).
+ * vkc_copy_regions_q8 writes float32 rows of src (offsets in floats, each region one row of at most
+ * 256 floats, a multiple of 4, at a dst a multiple of its length) as such rows. _ready: 1 when the
+ * device takes both. */
+int  vkc_relattn_kv8(int on);
+int  vkc_relattn_kv8_ready(void);
+int  vkc_copy_regions_q8(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n, uint32_t sbase);
 /* COLI_VK_RELATTN_TILE_DEC (off): the split decode's partials on chain_relattn_tile.comp (a KV head's query
  * heads a workgroup, the same bits as mode 1); on >= 0 sets it (tests), returns the one before */
 int  vkc_relattn_tile_dec(int on);
+/* the split decode on chain_relattn_dec.comp (COLI_VK_RELATTN_DEC, on), before the tiles' SPLIT and mode 1; returns
+ * the setting before, on -1 only reads it */
+int  vkc_relattn_dec(int on);
 /* Inkling-2's ops (chain_ink2.comp, made on first use; inkling2_chain.h):
  *   vkc_ink2_mix   the attention residuals' mix of nb block states (b_off + s*b_row + e*D) and
  *                  the partial stream (x_off + s*x_row), each RMS-normalised without a weight,
@@ -949,6 +961,7 @@ typedef struct {
     unsigned long long dsa_tiled;      /* DeepSeek V4's indexer scores in tiles of rows (chain_dsv4_idx.comp, mode 11) */
     unsigned long long moe_pipes;      /* chain_moe.comp's pipelines made (a driver's compile each: 20 minutes on a Radeon RX 580) */
     unsigned long long relattn_tile;   /* Inkling attention dispatches on chain_relattn_tile.comp */
+    unsigned long long relattn_dec;    /* Inkling decode splits on chain_relattn_dec.comp */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* A chain's frame failed and the chain turns itself off: the device lost only when it said so; a frame refused for

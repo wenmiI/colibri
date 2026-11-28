@@ -820,6 +820,7 @@ def _inkling_geometry(config, context, _model_dir):
     if passes > 1 and 0 < ls < le <= layers:
         state_layers += [ls + v % (le - ls) for v in range((passes - 1) * (le - ls))]
 
+    kv_file = bool(os.environ.get("COLI_KV_FILE"))
     state = 0
     fixed = 0
     workspace = 0
@@ -828,7 +829,10 @@ def _inkling_geometry(config, context, _model_dir):
         hd = swa_hd if local[i] else head_dim
         h = swa_heads if local[i] else heads
         rows = window if (local[i] and window > 0 and window < context) else context
-        state += 2 * kv * rows * hd * 4
+        # COLI_KV_FILE: a layer that keeps the whole context, from 64 MiB, is in a mapped file
+        # the kernel pages, not in RAM (inkling.c's ink_kv_in_file)
+        if not (kv_file and rows == context and 4 * kv * rows * hd >= 64 << 20):
+            state += 2 * kv * rows * hd * 4
         kvdim = kv * hd
         fixed += (2 * kvdim + 2 * hidden) * (conv_k - 1) * 4
         qdim = h * hd

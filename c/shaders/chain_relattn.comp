@@ -39,10 +39,9 @@ layout(std430, binding = 1) readonly buffer KB { float kc[]; };
 layout(std430, binding = 2) readonly buffer VB { float vc[]; };
 // KV16: the ring's K and V float16, two a word (vk_chain.c, vkc_relattn_kv16); the step's own rows stay float32
 layout(constant_id = 0) const bool KV16 = false;
+layout(constant_id = 1) const bool KV8 = false;
 layout(std430, binding = 1) readonly buffer KBH { uint kch[]; };
 layout(std430, binding = 2) readonly buffer VBH { uint vch[]; };
-float kf(int i) { return KV16 ? unpackHalf2x16(kch[i >> 1])[i & 1] : kc[i]; }
-float vf(int i) { return KV16 ? unpackHalf2x16(vch[i >> 1])[i & 1] : vc[i]; }
 layout(std430, binding = 3) writeonly buffer OB { float o[]; };
 layout(std430, binding = 4) readonly buffer SB { float kvs[]; };
 layout(std430, binding = 5) readonly buffer RB { float r[]; };
@@ -59,6 +58,18 @@ layout(push_constant) uniform P {
     int s0;
     int mode, nc;
 } p;
+// KV8: the ring's K and V int8, a row's hd codes four a word (the first in the low byte), then each
+// row's scale (float bits) after every row's codes, at word (KVH * cap * hd) / 4: a value is its code
+// times its row's scale (vk_chain.c, vkc_relattn_kv8; vkc_copy_regions_q8 writes them). k_off and v_off 0.
+float q8f(uint w, int i, uint sc) { return float(bitfieldExtract(int(w), 8 * (i & 3), 8)) * uintBitsToFloat(sc); }
+float kf(int i) {
+    if (KV8) return q8f(kch[i >> 2], i, kch[((p.KVH * p.cap * p.hd) >> 2) + i / p.hd]);
+    return KV16 ? unpackHalf2x16(kch[i >> 1])[i & 1] : kc[i];
+}
+float vf(int i) {
+    if (KV8) return q8f(vch[i >> 2], i, vch[((p.KVH * p.cap * p.hd) >> 2) + i / p.hd]);
+    return KV16 ? unpackHalf2x16(vch[i >> 1])[i & 1] : vc[i];
+}
 
 shared float qs[256];
 shared float rs[64];

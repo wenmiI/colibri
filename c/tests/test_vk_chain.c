@@ -70,6 +70,7 @@
 #include "../vk_tier.h"           /* vkt_host_pairs: the bench's CPU in place */
 #include "../vk_kvsplit.h"        /* the KV cache split between the device and the host */
 #include "../kv16.h"              /* a float16 KV cache's numbers (test_attn_kvh) */
+#include "../kv8.h"               /* an int8 KV ring's numbers (test_relattn_h) */
 #include "../delta_attention.h"      /* the KDA step the KDA ops follow */
 #include "../hyper_connections.h"    /* the mHC arithmetic */
 #include "../sparse_index.h"         /* GLM-5.3's k-pooled indexer */
@@ -919,6 +920,48 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
               S, pos_base, window, hd, H, KVH, e16, et16, d16, no);
         free(t16); free(kh); free(vh); vkc_free(khb); vkc_free(vhb);
     }
+    /* the ring in int8 with a scale a row (vkc_relattn_kv8, kv8.h; its offsets 0): mode 0 and the tiles the same bits
+     * again, the values within int8's rounding of the reference; and chain_cp2q8.comp writes a ring's float32 rows as
+     * kv8.h packs them (a code within one: the device's division need not round as the host's) */
+    if (vkc_relattn_kv8_ready() && hd % 4 == 0) {
+        const size_t rows = (size_t)KVH * cap, nq = rows * hd, b8 = nq + rows * 4;
+        uint8_t *k8 = calloc(b8, 1), *v8 = calloc(b8, 1);
+        kv8_pack_rows((int8_t *)k8, (float *)(k8 + nq), kr + koff, (int64_t)rows, hd);
+        kv8_pack_rows((int8_t *)v8, (float *)(v8 + nq), vr + koff, (int64_t)rows, hd);
+        VkcBuf *k8b = vkc_buf(b8, VKC_UP), *v8b = vkc_buf(b8, VKC_UP);
+        memcpy(vkc_ptr(k8b), k8, b8); memcpy(vkc_ptr(v8b), v8, b8);
+        VkcRelAttn p8 = p; p8.k_off = p8.v_off = 0;
+        float *t8 = malloc(no * sizeof *t8);
+        const int w8 = vkc_relattn_kv8(1), wt = vkc_relattn_tile_rows(1);
+        vkc_begin(); int ok8 = vkc_relattn(qb, k8b, v8b, ob, sb, rb, pb, tb, &p8); vkc_submit(1);
+        memcpy(t8, vkc_ptr(ob), no * sizeof *t8);
+        vkc_relattn_tile_rows(0);
+        vkc_begin(); ok8 = ok8 && vkc_relattn(qb, k8b, v8b, ob, sb, rb, pb, tb, &p8); vkc_submit(1);
+        vkc_relattn_tile_rows(wt); vkc_relattn_kv8(w8);
+        double e8 = relerr((float *)vkc_ptr(ob), ref, no, 1e-3), et8 = relerr(t8, ref, no, 1e-3);
+        size_t d8 = 0;
+        for (size_t i = 0; i < no; i++) d8 += memcmp(t8 + i, (float *)vkc_ptr(ob) + i, 4) != 0;
+        CHECK(ok8 && e8 < 5e-2 && et8 < 5e-2 && (H / KVH > 4 || !d8),
+              "relattn KV8 S %d pos %d window %d hd %d heads %d/%d: err %.2e, tiles %.2e, %zu of %zu differ",
+              S, pos_base, window, hd, H, KVH, e8, et8, d8, no);
+        if (S == 1 && pos_base > 0) printf("  relattn KV8 S 1 pos %d hd %d: err %.2e against float32's reference\n", pos_base, hd, e8);
+        VkcBuf *srcb = up(kr + koff, nq), *dq = vkc_buf(b8, VKC_DOWN);
+        VkcRegion *rg = malloc(rows * sizeof *rg);
+        for (size_t i = 0; i < rows; i++) rg[i] = (VkcRegion){i * hd, i * hd, (size_t)hd};
+        vkc_begin(); int okq = vkc_copy_regions_q8(dq, srcb, rg, (int)rows, (uint32_t)(nq / 4)); vkc_submit(1);
+        const uint8_t *g8 = (const uint8_t *)vkc_ptr(dq);
+        size_t cd = 0; double sd = 0;
+        for (size_t i = 0; i < nq; i++) cd += abs((int)(int8_t)g8[i] - (int)(int8_t)k8[i]) > 1;
+        for (size_t i = 0; i < rows; i++) {
+            float a8, b8f; memcpy(&a8, g8 + nq + 4 * i, 4); memcpy(&b8f, k8 + nq + 4 * i, 4);
+            double d = b8f == 0.f && a8 == 0.f ? 0 : fabs((double)a8 - b8f) / (fabs((double)b8f) + 1e-30);
+            if (d > sd) sd = d;
+        }
+        CHECK(okq && !cd && sd < 1e-6, "copy_regions_q8 %zu rows of %d: %zu codes off by more than one, scales within %.2e",
+              rows, hd, cd, sd);
+        free(rg); vkc_free(srcb); vkc_free(dq);
+        free(t8); free(k8); free(v8); vkc_free(k8b); vkc_free(v8b);
+    }
     /* a decode-sized step over more than a tile: the split (mode 1's partials, mode 2's join) on
      * chain_relattn_tile.comp's SPLIT and on mode 1, the same bits */
     int nmax = pos_base + S;
@@ -928,6 +971,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         VkcBuf *part = vkc_buf((size_t)S * H * nc * (hd + 2) * 4, VKC_DEV);
         float *dec = malloc(no * sizeof *dec);
         vkc_relattn_part(part);
+        const int wdec = vkc_relattn_dec(0);
         const int wd = vkc_relattn_tile_dec(1);
         VkcStats d0; vkc_stats(&d0);
         vkc_begin(); int okd = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
@@ -936,6 +980,21 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         vkc_relattn_tile_dec(0);
         vkc_begin(); okd = okd && vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
         vkc_relattn_tile_dec(wd);
+        /* chain_relattn_dec.comp (vkc_relattn_dec): the same partials from a workgroup a KV head, within rounding */
+        float *nd = malloc(no * sizeof *nd);
+        vkc_relattn_dec(1);
+        VkcStats n0; vkc_stats(&n0);
+        vkc_begin(); int okn = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+        VkcStats n1; vkc_stats(&n1);
+        memcpy(nd, vkc_ptr(ob), no * sizeof *nd);
+        vkc_relattn_dec(0);
+        vkc_begin(); okd = okd && vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+        double en = relerr(nd, ref, no, 1e-3);
+        const int ran = n1.relattn_dec > n0.relattn_dec, want = H / KVH <= 4 && hd <= 128 && hd % 16 == 0 && dr <= 64 && koff % 4 == 0;
+        CHECK(okn && en < 2e-5 && ran == want, "relattn dec S %d pos %d window %d hd %d heads %d/%d, %d tiles: err %.2e (%s)",
+              S, pos_base, window, hd, H, KVH, nc, en, ran ? "ran" : "did not run");
+        free(nd);
+        vkc_relattn_dec(wdec);
         vkc_relattn_part(NULL);
         double es = relerr((float *)vkc_ptr(ob), ref, no, 1e-3), ed = relerr(dec, ref, no, 1e-3);
         size_t dd = 0;
@@ -4553,6 +4612,60 @@ static void test_prewarm_moe(void) {
     printf("prewarm moe: chain_moe pipelines made: %llu, %llu, then %llu at first use\n", s1.moe_pipes - s0.moe_pipes,
            s2.moe_pipes - s1.moe_pipes, s3.moe_pipes - s2.moe_pipes);
 }
+/* COLI_VK_CHAIN_BENCH=relattn: one decode row's attention (vkc_relattn, S 1) at the end of a global layer's
+ * ring of N positions, Inkling-2-Mini's shape (24 heads, 8 KV heads, hd 128, d_rel 16, rel_extent 1024, a
+ * sink), the ring float16 or int8 (KV8) and the split on mode 1, the tiles (COLI_VK_RELATTN_TILE_DEC) or
+ * chain_relattn_dec.comp (COLI_VK_RELATTN_DEC);
+ * the ring zeros (the time does not follow the values). COLI_BENCH_N: the positions (65536,...,1048576).
+ * Per call: the wall time over 16 calls a frame, and the ring's bytes over it. */
+static void bench_relattn_dec(void) {
+    const int H = 24, KVH = 8, hd = 128, dr = 16, ext = 1024, kvd = KVH * hd;
+    const char *ne = getenv("COLI_BENCH_N");
+    long ns[16]; int nn = 0;
+    char buf[256]; snprintf(buf, sizeof buf, "%s", ne && *ne ? ne : "65536,131072,262144,524288,1048576");
+    for (char *t = strtok(buf, ","); t && nn < 16; t = strtok(NULL, ",")) ns[nn++] = atol(t);
+    float *q = fvec((size_t)H * hd, 1.f), *r = fvec((size_t)H * dr, 0.5f), *relp = fvec((size_t)dr * ext, 0.5f);
+    float tau[1 + 24] = {1.f};
+    for (int h = 0; h < H; h++) tau[1 + h] = 2.f;
+    float *scr = calloc((size_t)2 * kvd + 8, sizeof *scr);
+    VkcBuf *qb = up(q, (size_t)H * hd), *rb = up(r, (size_t)H * dr), *pb = up(relp, (size_t)dr * ext), *tb = up(tau, 1 + H),
+           *sb = up(scr, (size_t)2 * kvd + 8), *ob = vkc_buf((size_t)H * hd * 4, VKC_DEV);
+    printf("relattn decode, one row at the end of N positions (H %d, KVH %d, hd %d): ms a call, the ring's GB/s\n", H, KVH, hd);
+    for (int k = 0; k < nn; k++) {
+        const long N = ns[k], cap = N;
+        const int nc = (int)((N + 127) / 128);
+        VkcBuf *part = vkc_buf((size_t)H * nc * (hd + 2) * 4, VKC_DEV);
+        for (int mode = 0; mode < 2; mode++) {   /* 0 float16, 1 int8 */
+            const size_t rows = (size_t)KVH * cap, bytes = mode ? rows * (hd + 4) : rows * hd * 2;
+            VkcBuf *kb = vkc_buf(bytes, VKC_DEV), *vb = vkc_buf(bytes, VKC_DEV);
+            if (!kb || !vb || !part) { printf("  N %ld %s: no device memory for the ring\n", N, mode ? "int8" : "float16"); vkc_free(kb); vkc_free(vb); continue; }
+            vkc_begin(); vkc_zero(kb, 0, bytes / 4); vkc_zero(vb, 0, bytes / 4); vkc_submit(1);
+            VkcRelAttn p = {1, H, KVH, hd, (int)(N - 1), (int)cap, 0, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, kvd, kvd,
+                            0, H * dr, 0, 0, 1.f / sqrtf((float)hd), 1, 1};
+            vkc_relattn_part(part);
+            const int w16 = vkc_relattn_kv16(mode == 0), w8 = vkc_relattn_kv8(mode == 1);
+            for (int td = 0; td < 3; td++) {   /* mode 1, the tiles' SPLIT, chain_relattn_dec.comp */
+                const int wd = vkc_relattn_tile_dec(td == 1), wn = vkc_relattn_dec(td == 2);
+                vkc_begin(); int ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+                double t0 = bnow();
+                vkc_begin();
+                for (int i = 0; i < 16 && ok; i++) ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p);
+                vkc_submit(1);
+                double ms = (bnow() - t0) * 1e3 / 16;
+                vkc_relattn_tile_dec(wd); vkc_relattn_dec(wn);
+                printf("  N %8ld %-7s %-13s %8.3f ms  %6.1f GB/s%s\n", N, mode ? "int8" : "float16", td == 2 ? "dec (KV head)" : td ? "tiles (KV head)" : "mode 1",
+                       ms, 2.0 * bytes / (ms * 1e6), ok ? "" : "  FAILED");
+            }
+            vkc_relattn_kv16(w16); vkc_relattn_kv8(w8);
+            vkc_relattn_part(NULL);
+            vkc_free(kb); vkc_free(vb);
+        }
+        vkc_free(part);
+    }
+    vkc_free(qb); vkc_free(rb); vkc_free(pb); vkc_free(tb); vkc_free(sb); vkc_free(ob);
+    free(q); free(r); free(relp); free(scr);
+}
+
 int main(int argc, char **argv) {
     test_hyb_gate();   /* no device needed */
     const char *spv = argc > 1 ? argv[1] : "shaders/qmatmul.spv";
@@ -4569,6 +4682,7 @@ int main(int argc, char **argv) {
     if (!vkc_init()) { printf("FAIL: the chain's pipelines did not come up\n"); return 1; }
     if (getenv("COLI_VK_CHAIN_BENCH")) {
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "bd")) bench_bd();
+        if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "relattn")) { bench_relattn_dec(); return 0; }
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "small")) bench_small();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "moe")) bench_moe();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "xb")) bench_xb();

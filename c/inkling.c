@@ -31,6 +31,9 @@
 #if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
 #include <sys/resource.h>
 #include <sys/select.h>                              /* serve-loop stdin poll (POSIX); inkling serves on Linux */
+#include <sys/mman.h>                                /* COLI_KV_FILE: the host's K/V in a mapped file */
+#include <unistd.h>
+#include <errno.h>
 #endif
 #include "cpu_check.h"   /* the processor runs what this build assumes, or it says so (#1979) */
 #include "cli_args.h"
@@ -2848,15 +2851,67 @@ static void ink_vk_tmp_free(Slot *s) {
 static int  ink_vk_load(void *ctx, int layer, int e, VktExpertSrc *src, void **h);
 static void ink_vk_unhold(void *ctx, void *h);
 static int  ink_vk_load_batch(void *ctx, int layer, const int *e, int n, VktExpertSrc *srcs, void **h);
+/* COLI_KV_FILE=<dir>: the host's K/V of the layers that keep the whole context (the global ones)
+ * in a sparse file there, mapped, which the kernel pages. The dense chain's mirrors are the working
+ * copy; the host's is read when the CPU steps or a mirror is made again, so its pages need not hold
+ * the RAM the tier's host pool and the expert cache could have. The sliding layers' rings, and any
+ * layer under 64 MiB, stay in RAM; a file that cannot be made leaves that layer in RAM too. */
+static const char *ink_kv_dir(void) {
+    static int r; static const char *d;
+    if (!r) { r = 1; d = getenv("COLI_KV_FILE"); if (d && !*d) d = NULL; }
+    return d;
+}
+static int ink_kv_in_file(const Cfg *c, int i, int max_t) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    const int64_t rows = kv_ring_rows(c, i, max_t);
+    return ink_kv_dir() && rows == max_t && 4 * (int64_t)L_KV(c, i) * rows * L_HD(c, i) >= ((int64_t)64 << 20);
+#else
+    (void)c; (void)i; (void)max_t;
+    return 0;
+#endif
+}
+#define INK_KV_MAPS 1024
+static struct { void *p; size_t n; } g_ink_kv_map[INK_KV_MAPS];
+static int g_ink_kv_maps;
+static float *kv_buf(int64_t n, int file) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    if (file && g_ink_kv_maps < INK_KV_MAPS) {
+        char path[4096];
+        snprintf(path, sizeof path, "%s/colibri-kv-XXXXXX", ink_kv_dir());
+        const size_t bytes = (size_t)n * sizeof(float);
+        int fd = mkstemp(path);
+        if (fd >= 0) {
+            unlink(path);   /* gone with the process */
+            void *p = ftruncate(fd, (off_t)bytes) == 0 ? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+            close(fd);
+            if (p != MAP_FAILED) {
+                g_ink_kv_map[g_ink_kv_maps].p = p; g_ink_kv_map[g_ink_kv_maps++].n = bytes;
+                return (float *)p;
+            }
+        }
+        fprintf(stderr, "[kv] COLI_KV_FILE=%s: no mapped file (%s); this layer's K/V in RAM\n", ink_kv_dir(), strerror(errno));
+    }
+#else
+    (void)file;
+#endif
+    return falloc(n);
+}
+static void kv_buf_free(float *p) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    for (int k = 0; p && k < g_ink_kv_maps; k++)
+        if (g_ink_kv_map[k].p == p) { munmap(p, g_ink_kv_map[k].n); g_ink_kv_map[k] = g_ink_kv_map[--g_ink_kv_maps]; return; }
+#endif
+    free(p);
+}
 /* The KV a serve allocates once it runs (every slot at the whole context; kv_alloc's
- * rows), which the tier's host pool must leave in RAM. */
+ * rows), which the tier's host pool must leave in RAM (not the layers in COLI_KV_FILE's file). */
 static int ink_ctx_max(void);
 static size_t ink_kv_later(const Model *m) {
     const Cfg *c = &m->c;
     int t = ink_ctx_max() + 8;
     size_t b = 0;
     for (int i = 0; i < c->n_state; i++)   /* the loop's later passes keep their own (Inkling-2-Mini) */
-        b += 2 * (size_t)L_KV(c, i) * (size_t)kv_ring_rows(c, i, t) * (size_t)L_HD(c, i) * sizeof(float);
+        if (!ink_kv_in_file(c, i, t)) b += 2 * (size_t)L_KV(c, i) * (size_t)kv_ring_rows(c, i, t) * (size_t)L_HD(c, i) * sizeof(float);
     return b * (size_t)(g_ink_mux_slots > 1 ? g_ink_mux_slots : 1);
 }
 static size_t ink_ps_plan(void);   /* the prefix store's budget (prefix_store.h), planned with the RAM */
@@ -3730,6 +3785,7 @@ static int64_t ink_cs_cells(Cfg *c, int bank, int layer);
 #ifdef COLI_CUDA
 #include "cuda_chain.h"
 #include "kv16.h"            /* kv16_pack: the float16 mirrors (COLI_CUDA_KV16) */
+#include "kv8.h"             /* kv8_pack_rows: the int8 mirrors (COLI_VK_KV8) */
 #include "inkling2_cuchain.h"   /* COLI_CUDA_CHAIN: Inkling-2's on a CUDA device */
 #endif
 
@@ -4076,7 +4132,7 @@ static void kv_alloc(Model *m, int max_t) {
 
     m->max_t = max_t;
     m->K = calloc(c->n_state, sizeof(float*)); m->V = calloc(c->n_state, sizeof(float*));
-    int64_t ring = 0, full = 0;
+    int64_t ring = 0, full = 0, filed = 0;
     for (int i = 0; i < c->n_state; i++) {
         int kv = L_KV(c,i), hd = L_HD(c,i);
         int64_t rows     = kv_ring_rows(c, i, max_t);
@@ -4085,8 +4141,10 @@ static void kv_alloc(Model *m, int max_t) {
             m->K[i] = oldK[i]; m->V[i] = oldV[i];
             oldK[i] = NULL;    oldV[i] = NULL;
         } else {
-            m->K[i] = falloc((int64_t)kv * rows * hd);
-            m->V[i] = falloc((int64_t)kv * rows * hd);
+            const int fb = ink_kv_in_file(c, i, max_t);
+            m->K[i] = kv_buf((int64_t)kv * rows * hd, fb);
+            m->V[i] = kv_buf((int64_t)kv * rows * hd, fb);
+            if (fb) filed += 2 * (int64_t)kv * rows * hd * (int64_t)sizeof(float);
             for (int h = 0; h < kv && keep; h++) {
                 memcpy(m->K[i] + (int64_t)h * rows * hd,
                        oldK[i] + (int64_t)h * old_max * hd, (size_t)keep * hd * sizeof(float));
@@ -4097,11 +4155,14 @@ static void kv_alloc(Model *m, int max_t) {
         ring += 2 * (int64_t)kv * rows  * hd * (int64_t)sizeof(float);
         full += 2 * (int64_t)kv * max_t * hd * (int64_t)sizeof(float);
     }
-    if (oldK) for (int i = 0; i < c->n_state; i++) { free(oldK[i]); free(oldV[i]); }
+    if (oldK) for (int i = 0; i < c->n_state; i++) { kv_buf_free(oldK[i]); kv_buf_free(oldV[i]); }
     free(oldK); free(oldV);
     if (ring < full)
         fprintf(stderr, "[kv] %.1f MiB (ring buffers on sliding layers; full cache would be %.1f MiB)\n",
                 ring/1048576.0, full/1048576.0);
+    if (filed)
+        fprintf(stderr, "[kv] %.1f MiB of it in a mapped file in %s (COLI_KV_FILE), paged by the kernel\n",
+                filed/1048576.0, ink_kv_dir());
 
     /* the record describes those same positions, so it survives with them --
      * unless its own allocation fails, in which case reuse simply stops. */
