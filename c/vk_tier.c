@@ -1578,7 +1578,7 @@ static int issue_big(int layer, const float *x, int S, int K, const int *idx, co
     return total + T.hy_n;
 }
 static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
-                      float limit, int nt, float *gu, float *hh, float *dn, const float *pw);
+                      float limit, int nt, float *gu, float *hh, float *dn, const float *pw, float sa, float sb, const float *sg);
 static int join_big(const float **rows) {
     double t0 = vkt_now_ms(), tc = t0 - T.t_issued;
     T.cpu_ms += tc;
@@ -1587,7 +1587,7 @@ static int join_big(const float **rows) {
     int hok = 1;
     if (hn) {
         hok = host_pairs(T.hy_hx, T.hy_x, hn, T.c.hidden, T.c.inter, T.c.act_limit, 0, T.hy_gu, T.hy_hh, T.hy_out,
-                         T.c.act == VKT_ACT_SWIGLU_V4 ? T.hy_w : NULL);
+                         T.c.act == VKT_ACT_SWIGLU_V4 ? T.hy_w : NULL, T.c.act == VKT_ACT_SITU ? T.c.act_a : 0.f, T.c.act_b, NULL);
         double th = vkt_now_ms() - t0;
         T.hy_ms += th; T.cpu_ms += th; T.hyb_steps++; T.hyb_pairs += (unsigned long long)hn;
         T.hy_n = 0;
@@ -2337,9 +2337,10 @@ static void hy_act_v4(float *h, const float *g, const float *u, int I, float lim
     }
 }
 /* pw: the pairs' route weights for DeepSeek V4's expert (hy_act_v4, the weight in the row as
- * the device's), NULL for SwiGLU */
+ * the device's), NULL for SwiGLU; sa > 0: SiTU with the softcaps sa and sb (the engine's CPU
+ * form, inkling.c's ink_glu), gate's and up's products times sg[p] first (NULL: 1) */
 static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
-                      float limit, int nt, float *gu, float *hh, float *dn, const float *pw) {
+                      float limit, int nt, float *gu, float *hh, float *dn, const float *pw, float sa, float sb, const float *sg) {
     if (np < 1) return 1;
     /* The pairs of one expert side by side (q: their place in ord), a group reading the
      * expert's rows once for all of its pairs: a prompt step's experts of a few rows, or the
@@ -2430,6 +2431,14 @@ static int host_pairs(const VktHostExpert *const *hx, const float *const *xr, in
         for (int q = 0; q < np; q++) {
             const float *g = gu + (size_t)q * 2 * I, *u = g + I; float *h = hh + (size_t)q * I;
             if (pw) { hy_act_v4(h, g, u, I, limit, pw[ord[q]]); continue; }
+            if (sa > 0.f) {
+                const float sc = sg ? sg[ord[q]] : 1.f;
+                for (int o = 0; o < I; o++) {
+                    const float gv = g[o] * sc, uv = u[o] * sc;
+                    h[o] = tanhf(gv / sa) * sa * (1.f / (1.f + expf(-gv))) * (tanhf(uv / sb) * sb);
+                }
+                continue;
+            }
             for (int o = 0; o < I; o++) {
                 float gv = g[o], uv = u[o];
                 if (limit > 0.f) { gv = gv < limit ? gv : limit; uv = uv < -limit ? -limit : uv > limit ? limit : uv; }
@@ -2477,12 +2486,18 @@ out:
 }
 int vkt_host_pairs(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
                    float limit, int nt, float *gu, float *hh, float *dn) {
-    return host_pairs(hx, xr, np, D, I, limit, nt, gu, hh, dn, NULL);
+    return host_pairs(hx, xr, np, D, I, limit, nt, gu, hh, dn, NULL, 0.f, 0.f, NULL);
 }
 int vkt_host_pairs_w(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
                      float limit, int nt, float *gu, float *hh, float *dn, const float *w) {
-    return host_pairs(hx, xr, np, D, I, limit, nt, gu, hh, dn, w);
+    return host_pairs(hx, xr, np, D, I, limit, nt, gu, hh, dn, w, 0.f, 0.f, NULL);
 }
+int vkt_host_pairs_situ(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
+                        float a, float b, const float *sg, int nt, float *gu, float *hh, float *dn) {
+    if (!(a > 0.f) || !(b > 0.f)) return 0;
+    return host_pairs(hx, xr, np, D, I, 0.f, nt, gu, hh, dn, NULL, a, b, sg);
+}
+int vkt_hybrid_situ(void) { return T.on && T.hybrid && T.c.act == VKT_ACT_SITU; }
 /* room for a step's S input rows of the CPU's pairs (hy_keep_x), before any is taken */
 static int grow_hyx(int S) {
     if (S <= T.hy_xcap) return 1;
@@ -2703,7 +2718,8 @@ int vkt_join(const float **rows) {
     int hok = 1;
     if (hn) {
         hok = host_pairs(T.hy_hx, T.hy_x, hn, T.c.hidden, T.c.inter, T.c.act_limit, 0,
-                         T.hy_gu, T.hy_hh, T.hy_out, T.c.act == VKT_ACT_SWIGLU_V4 ? T.hy_w : NULL);
+                         T.hy_gu, T.hy_hh, T.hy_out, T.c.act == VKT_ACT_SWIGLU_V4 ? T.hy_w : NULL,
+                         T.c.act == VKT_ACT_SITU ? T.c.act_a : 0.f, T.c.act_b, NULL);
         double th = vkt_now_ms() - t0;
         T.hy_ms += th; T.hy_steps++; T.hy_pairs += (unsigned long long)hn;
         tc += th; t0 += th;
@@ -2882,6 +2898,20 @@ static size_t tier_expert_bytes_at(size_t a) {
     unsigned long long sum = 0;
     for (int l = 0; l < T.main_layers; l++) sum += room[T.lcls[l]];
     return T.main_layers ? (size_t)((sum + (unsigned long long)T.main_layers - 1) / (unsigned long long)T.main_layers) : room[0];
+}
+/* the largest of those rooms (a host pool short of every expert holds the ones the device
+ * leaves, whichever classes they are: host_init) */
+static size_t tier_room_max_at(size_t a) {
+    size_t mx = 0;
+    for (int c = 0; c < T.ncls; c++) {
+        size_t r = 0;
+        for (int k = 0; k < 3; k++) {
+            size_t w = T.pad_w[c][k == 2], sc = T.pad_s[c][k == 2];
+            r += (w + a - 1) / a * a + (sc + a - 1) / a * a;
+        }
+        if (r > mx) mx = r;
+    }
+    return mx;
 }
 
 /* A prompt chunk's staging (VktConfig.stage, vk_dmoe.h) takes one layer's host pool experts at a time,
@@ -3085,6 +3115,17 @@ static void host_init(long long all) {
     long long per = T.h_exact ? (long long)((blk - T.h_max) / T.h_bytes + 1) : (long long)(blk / T.exp_bytes), nb = (held + per - 1) / per;
     size_t lim = (size_t)nb * blk;
     if (held < per) lim = (size_t)held * (T.h_exact ? T.h_bytes : T.exp_bytes) + (T.h_exact ? T.h_max : 0) + 4096;
+    /* Short of every expert, the pool holds the ones the device leaves whichever forms they are,
+     * and with forms by layer those need not be the average's: its limit counts them in the
+     * largest room, as far as the RAM it was sized from goes (its blocks come as experts do).
+     * Inkling-2-Mini UD-Q4_K_XL on a 16 GB card: 600 in 3.00 GiB by the average, and 50 of its
+     * four layers of other types refused, so those layers never ran their experts in the frame. */
+    if (!T.h_exact && T.per_layer) {
+        const size_t hr = tier_room_max_at(coli_vk_buffer_alignment());
+        double wl = (double)held * (double)hr;
+        if (wl > want) wl = want;
+        if (wl > (double)lim) lim = ((size_t)wl + blk - 1) / blk * blk;
+    }
     coli_vk_tier_pool_limit_dev(2, lim);
     T.dmax[2] = (int)fit; T.max_resident += (int)fit; T.h_budget = lim;
     T.promote_rate = T.full ? rate : 0;
@@ -3510,10 +3551,12 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     host_init(all);           /* and the rest in system RAM the device reads */
     /* hybrid steps: a decode step's or a verify's host pool experts of block types on the CPU,
      * in place, while the device computes the ones it holds (COLI_VK_HYBRID=0: the device
-     * reads them over PCIe). SwiGLU, and DeepSeek V4's expert with the device's roundings
-     * (hy_act_v4); Kimi K3's SiTU stays on the device. */
+     * reads them over PCIe). SwiGLU, DeepSeek V4's expert with the device's roundings
+     * (hy_act_v4), and SiTU where the engine asks (hybrid_situ: Inkling-2); Kimi K3's SiTU
+     * stays on the device. */
     const char *hy = getenv("COLI_VK_HYBRID");
-    T.hybrid = T.dmax[2] > 0 && (T.c.act == VKT_ACT_SWIGLU || T.c.act == VKT_ACT_SWIGLU_V4) && !(hy && *hy == '0');
+    T.hybrid = T.dmax[2] > 0 && (T.c.act == VKT_ACT_SWIGLU || T.c.act == VKT_ACT_SWIGLU_V4 ||
+                                 (T.c.act == VKT_ACT_SITU && T.c.hybrid_situ)) && !(hy && *hy == '0');
     /* and a prompt step's host pool experts of at most COLI_VK_HYBRID_BIG_ROWS rows */
     const char *hbr = getenv("COLI_VK_HYBRID_BIG_ROWS");
     T.hy_big = hbr && *hbr ? atoi(hbr) : 2;

@@ -2979,6 +2979,7 @@ static void ink_vk_tier_start(Model *m) {
                         .gate_up = f, .down = fd, .layer_gate_up = lgu, .layer_down = ldn,
                         /* Inkling-2: softcap(g, a) * sigmoid(g) * softcap(u, b), ink_glu's */
                         .act = c->v2 ? VKT_ACT_SITU : VKT_ACT_SWIGLU, .act_a = c->gate_cap, .act_b = c->up_cap,
+                        .hybrid_situ = 1,   /* the host pool's pairs on the CPU in the hybrid steps (vk_dmoe.h) */
                         .max_rows = INK_VK_ROWS * c->topk,
                         .ram_reserve = (size_t)slotb * (size_t)m->cache[0].cap * (size_t)nsp,
                         .ram_floor = (size_t)slotb * (size_t)c->topk * (size_t)nsp, .ram_given = ink_vk_ram_given,

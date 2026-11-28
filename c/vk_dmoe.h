@@ -77,6 +77,7 @@ typedef struct {
     int act; float limit;
     int flags;                         /* the step inside its frame (flags), or frames A/B/C (timelines) */
     unsigned long long serial;         /* flags: the frame the step is in (the host submits it before it waits) */
+    float a, b;                        /* act 1 (SiTU): the softcaps */
 } VkcHybJob;
 typedef struct {
     VkcHybJob job[2]; int nq, err;     /* the steps kept, oldest first: one, or two while the next step is recorded */
@@ -85,6 +86,7 @@ typedef struct {
     float *gu, *hh, *dn, *ys; int cap; /* scratch: gate and up, the hidden rows, down, the rows' sums, for cap pairs */
     int ycap;
     int *ps, *pk, pcap; const VktHostExpert **hp; const float **xp;   /* a prompt chunk's pairs: past the decode's arrays */
+    float *sg; int sgcap;              /* SiTU: the pairs' gate and up scales (d->escale's) */
     int big_team;                      /* a prompt chunk's team (vkc_dmoe_pc_probe), 0: the decode's */
     unsigned long long big_pairs; double big_ms;   /* a prompt chunk's pairs and their time */
 } VkcHyb;
@@ -233,10 +235,25 @@ static void vkc_hyb_compute(VkcDmoe *d, const VkcHybJob *j) {
     const VktHostExpert *hp_d[VKC_DMOE_ROWS * VKC_ROUTE_KMAX], **hp = hp_d; const float *xp_d[VKC_DMOE_ROWS * VKC_ROUTE_KMAX], **xp = xp_d;
     if (ps != ps_d) { hp = w->hp; xp = w->xp; }
     for (int p = 0; p < np; p++) { hp[p] = &hx[ids[ps[p] * K + pk[p]]]; xp[p] = x + (size_t)ps[p] * D; }
-    if (!vkt_host_pairs(hp, xp, np, D, I, j->limit, n > VKC_DMOE_ROWS && w->big_team > 0 ? w->big_team : vkc_hyb_threads(),
-                        w->gu, w->hh, dn)) w->err = 1;
+    const int nt = n > VKC_DMOE_ROWS && w->big_team > 0 ? w->big_team : vkc_hyb_threads();
+    /* SiTU (Inkling-2): an NVFP4 expert's global scales as its device entry has them
+     * (vkc_dmoe_scale_entry, 0 = 1): gate's and up's products times the first, the route
+     * weight times the second */
+    const float *esc = j->act == 1 && d->escale ? d->escale + (size_t)j->i * E * 2 : NULL;
+    if (j->act == 1) {
+        if (w->sgcap < np) {
+            free(w->sg); w->sg = malloc((size_t)np * sizeof(float)); w->sgcap = w->sg ? np : 0;
+            if (!w->sgcap) { w->err = 1; return; }
+        }
+        for (int p = 0; p < np; p++) {
+            const float v = esc ? esc[(size_t)ids[ps[p] * K + pk[p]] * 2] : 0.f;
+            w->sg[p] = v != 0.f ? v : 1.f;
+        }
+        if (!vkt_host_pairs_situ(hp, xp, np, D, I, j->a, j->b, w->sg, nt, w->gu, w->hh, dn)) w->err = 1;
+    } else if (!vkt_host_pairs(hp, xp, np, D, I, j->limit, nt, w->gu, w->hh, dn)) w->err = 1;
     for (int p = 0; p < np; p++) {   /* in rank order within a row */
         float wv = wt[ps[p] * K + pk[p]]; float *ys = w->ys + (size_t)ps[p] * D; const float *o = dn + (size_t)p * D;
+        if (esc) { const float ds = esc[(size_t)ids[ps[p] * K + pk[p]] * 2 + 1]; if (ds != 0.f) wv *= ds; }
         for (int c = 0; c < D; c++) ys[c] += wv * o[c];
     }
     memcpy(y, w->ys, (size_t)n * D * sizeof(float));
@@ -356,6 +373,7 @@ static int vkc_dmoe_patch(VkcDmoe *d) {
         int r = vkt_dev_entry(l, e, d->tabh + j * ent, d->hybrid ? d->tabhh + j * ent : NULL, d->hybrid ? d->hx + j : NULL, &host);
         if (r <= 0) return 0;
         vkc_dmoe_scale_entry(d, i, e, d->tabh + j * ent);
+        if (d->hybrid) vkc_dmoe_scale_entry(d, i, e, d->tabhh + j * ent);   /* the device's experts of a hybrid step */
         if (d->hybrid && d->hx_n) d->hx_n[i] += (d->hx[j].g != NULL) - had;
         if (d->hostm) d->hostm[j] = host;
         if (d->keep_valid) vkc_keep_entry(d, j);
@@ -389,6 +407,7 @@ static int vkc_dmoe_read(VkcDmoe *d) {
             if (vkt_dev_table_hybrid(d->lo + i, d->tabhh + (size_t)i * E * COLI_VK_XB_ENTRY, d->hx + (size_t)i * E) < 0) { d->hybrid = 0; break; }
             d->hx_n[i] = 0;
             for (int e = 0; e < E; e++) d->hx_n[i] += d->hx[(size_t)i * E + e].g != NULL;
+            for (int e = 0; d->escale && e < E; e++) vkc_dmoe_scale_entry(d, i, e, d->tabhh + ((size_t)i * E + e) * COLI_VK_XB_ENTRY);
         }
     }
     d->stg_on = d->big && d->big_step && vkc_dmoe_stage_read(d);
@@ -800,7 +819,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
         m.E = d->E; m.floats = 0;
         if (!vkc_route(lg, bias, d->rid, d->rwt, &r) || !vkc_copy(d->hxx, 0, x, 0, (size_t)n * d->D) || !vkc_hyb_start() ||
             !vkc_ev_signal(g)) return 0;
-        VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1};
+        VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1, m.a, m.b};
         vkc_hyb_post(&j);
         if (!vkc_moe_rows(x, d->rid, d->rwt, d->tabhyb, &d->rows, d->y, &m) || !vkc_ev_wait(g) ||
             !vkc_ew(d->y, d->y, d->cy, NULL, NULL, &add)) return 0;
@@ -827,7 +846,8 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
         d->steps++; d->big_steps++;
         return 1;
     }
-    if (d->hybrid && d->gate.use && d->hx_n && d->hx_n[i] > 0 && m.act == 0) {
+    /* SwiGLU, and SiTU where the tier computes its pairs (vkt_hybrid_situ: Inkling-2) */
+    if (d->hybrid && d->gate.use && d->hx_n && d->hx_n[i] > 0 && (m.act == 0 || (m.act == 1 && vkt_hybrid_situ()))) {
         /* frame A: the route and the input rows down, then the device's timeline; frame B:
          * the device's experts; frame C, after the host's: the CPU's sum added */
         uint64_t g = ++g_vkc_hyb_seq;
@@ -837,7 +857,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
         if (d->ev) {
             /* in the frame: the device's event, its experts, the wait for the host's event, the sum */
             if (!vkc_ev_signal(g)) return 0;
-            VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1};
+            VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1, m.a, m.b};
             vkc_hyb_post(&j);
             if (!vkc_moe(x, d->rid, d->rwt, d->tabhyb, d->hid, d->y, &m) || !vkc_ev_wait(g) ||
                 !vkc_ew(d->y, d->y, d->cy, NULL, NULL, &add)) return 0;
@@ -847,7 +867,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
             while (g_vkc_hyb.nq > 1 && !g_vkc_hyb_in) vkc_hyb_flush_oldest();
             return 1;
         }
-        VkcHybJob j = {d, i, n, g, m.act, m.limit, 0, 0};
+        VkcHybJob j = {d, i, n, g, m.act, m.limit, 0, 0, m.a, m.b};
         if (!vkc_hybrid_submit(g)) return 0;
         vkc_hyb_post(&j);   /* frame A is on its way: g will come */
         if (!vkc_begin() || !vkc_moe(x, d->rid, d->rwt, d->tabhyb, d->hid, d->y, &m) || !vkc_submit(0)) return 0;

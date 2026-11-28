@@ -182,6 +182,10 @@ typedef struct {
     int layers, experts, hidden, inter, topk;
     VktFmt gate_up, down;
     int act; float act_limit, act_a, act_b;
+    /* Optional: a SiTU engine's host pool pairs computed by the CPU in the hybrid steps too
+     * (vkt_host_pairs_situ); without it a SiTU expert of the pool is read by the device over
+     * PCIe (Kimi K3, not measured with them) */
+    int hybrid_situ;
     int max_rows;                  /* most (row, expert) assignments one vkt_issue carries */
     size_t ram_reserve;            /* bytes the engine's RAM caches may still grow by */
     /* Optional: the host pool (system RAM the device reads) comes out of the RAM those caches
@@ -366,6 +370,13 @@ int  vkt_host_pairs(const VktHostExpert *const *hx, const float *const *xr, int 
  * so out[p] carries it, as the device's rows do. */
 int  vkt_host_pairs_w(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
                       float limit, int nt, float *gu, float *hh, float *out, const float *w);
+/* vkt_host_pairs for SiTU (VKT_ACT_SITU): a*tanh(g/a)*sigmoid(g) * b*tanh(u/b), gate's and up's
+ * products of pair p times sg[p] first (Inkling-2's NVFP4 experts from a GGUF, their global
+ * scale; sg NULL: 1) */
+int  vkt_host_pairs_situ(const VktHostExpert *const *hx, const float *const *xr, int np, int D, int I,
+                         float a, float b, const float *sg, int nt, float *gu, float *hh, float *out);
+/* 1 when the hybrid steps compute the host pool's SiTU pairs on the CPU (VktConfig.hybrid_situ) */
+int  vkt_hybrid_situ(void);
 /* whether the tier keeps experts in its host pool (system RAM the device reads over PCIe) */
 int  vkt_host_pool_on(void);
 /* the device memory the budget left for a prompt chunk's staging (VktConfig.stage), 0 none */
@@ -397,6 +408,8 @@ typedef struct { const uint8_t *g, *u, *d; int tg, td; size_t rgu, rd; const flo
 static inline int vkt_dev_table_hybrid(int l,uint32_t *e,VktHostExpert *h){(void)l;(void)e;(void)h;return -1;}
 static inline int vkt_dev_entry(int l,int e,uint32_t *t,uint32_t *th,VktHostExpert *h,uint8_t *o){(void)l;(void)e;(void)t;(void)th;(void)h;(void)o;return -1;}
 static inline int vkt_host_pairs(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float l,int t,float *g,float *u,float *o){(void)h;(void)x;(void)n;(void)D;(void)I;(void)l;(void)t;(void)g;(void)u;(void)o;return 0;}
+static inline int vkt_host_pairs_situ(const VktHostExpert *const *h,const float *const *x,int n,int D,int I,float a,float b,const float *s,int t,float *g,float *u,float *o){(void)h;(void)x;(void)n;(void)D;(void)I;(void)a;(void)b;(void)s;(void)t;(void)g;(void)u;(void)o;return 0;}
+static inline int vkt_hybrid_situ(void){return 0;}
 static inline int vkt_dev_changes(unsigned s,int *c,int m){(void)s;(void)c;(void)m;return -1;}
 static inline int  vkt_wanted(void){return 0;}
 static inline int  vkt_init(const VktConfig *c, uint32_t *const *h){(void)c;(void)h;return 0;}

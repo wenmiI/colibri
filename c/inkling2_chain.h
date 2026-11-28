@@ -824,6 +824,7 @@ static void ink2c_report(Model *m) {
                     "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %llu layer steps' experts in the frame, "
                     "%.1f MiB on the device\n",
             ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms, ch->dm_layers, st.dev_bytes / 1048576.0);
+    vkc_dmoe_hyb_report("inkling2", &ch->dm);
     vkc_prof_print();
 }
 

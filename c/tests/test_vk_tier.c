@@ -1539,6 +1539,59 @@ static void promote_case(void) {
     model_free();
 }
 
+/* vkt_host_pairs_situ alone (Inkling-2's hybrid pairs): NVFP4 gate, up and down, SiTU with
+ * Inkling-2's softcaps (4, 25) and a gate and up scale a pair (the NVFP4 experts' global scale),
+ * 12 pairs of three experts as host_pairs_case; grouped and one by one the same bits, and the
+ * float reference within tol */
+static void host_pairs_situ_case(double tol) {
+    enum { HP = 512, FP = 256, NE = 3, NR = 8, NP = 12 };
+    static const int pe[NP] = {0, 1, 2, 0, 1, 0, 2, 0, 0, 1, 0, 0}, pr[NP] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7};
+    const float A = 4.f, B = 25.f;
+    const VktFmt f = {(VktSrc)(VKT_SRC_GGML + GQ_NVFP4), 0};
+    Ex xe[NE]; VktHostExpert hv[NE], hp[NP]; const VktHostExpert *hx[NP]; const float *xr[NP]; float sg[NP];
+    for (int e = 0; e < NE; e++) {
+        mat_make_block(&xe[e].g, f, HP, FP); mat_make_block(&xe[e].u, f, HP, FP); mat_make_block(&xe[e].d, f, FP, HP);
+        hv[e] = (VktHostExpert){xe[e].g.codes, xe[e].u.codes, xe[e].d.codes, GQ_NVFP4, GQ_NVFP4,
+                                (size_t)gq_row_bytes(GQ_NVFP4, HP), (size_t)gq_row_bytes(GQ_NVFP4, FP), NULL, NULL, NULL, 0, 0};
+    }
+    float *x = malloc((size_t)NR * HP * sizeof(float)), *gs = malloc((size_t)NP * 2 * FP * sizeof(float)),
+          *hs = malloc((size_t)NP * FP * sizeof(float)), *all = malloc((size_t)NP * HP * sizeof(float)),
+          *one = malloc((size_t)NP * HP * sizeof(float)), *hr = malloc((size_t)FP * sizeof(float));
+    for (int i = 0; i < NR * HP; i++) x[i] = frnd();
+    for (int p = 0; p < NP; p++) {
+        hp[p] = hv[pe[p]]; hx[p] = &hp[p]; xr[p] = x + (size_t)pr[p] * HP;
+        sg[p] = 0.5f + (float)(rnd() % 1000) / 666.f;   /* 0.5 .. 2 */
+    }
+    int ok = vkt_host_pairs_situ(hx, xr, NP, HP, FP, A, B, sg, 3, gs, hs, all);
+    for (int p = 0; p < NP && ok; p++) ok = vkt_host_pairs_situ(&hx[p], &xr[p], 1, HP, FP, A, B, &sg[p], 2, gs, hs, one + (size_t)p * HP);
+    CHECK(ok, "host pairs SiTU: vkt_host_pairs_situ failed");
+    CHECK(!vkt_host_pairs_situ(hx, xr, 1, HP, FP, 0.f, B, NULL, 1, gs, hs, one), "host pairs SiTU: a softcap of 0 was taken");
+    int diff = ok ? memcmp(all, one, (size_t)NP * HP * sizeof(float)) != 0 : 1;
+    double worst = 0;
+    for (int p = 0; p < NP && ok; p++) {
+        const Ex *m = &xe[pe[p]]; const float *xi = xr[p]; double mx = 0, er = 0;
+        for (int o = 0; o < FP; o++) {
+            double g = 0, u = 0;
+            for (int i = 0; i < HP; i++) { g += (double)m->g.w[(size_t)o * HP + i] * xi[i]; u += (double)m->u.w[(size_t)o * HP + i] * xi[i]; }
+            g *= sg[p]; u *= sg[p];
+            hr[o] = (float)(tanh(g / A) * A / (1.0 + exp(-g)) * (tanh(u / B) * B));
+        }
+        for (int o = 0; o < HP; o++) {
+            double y = 0;
+            for (int i = 0; i < FP; i++) y += (double)m->d.w[(size_t)o * FP + i] * hr[i];
+            if (fabs(y) > mx) mx = fabs(y);
+            if (fabs(y - all[(size_t)p * HP + o]) > er) er = fabs(y - all[(size_t)p * HP + o]);
+        }
+        if (mx > 0 && er / mx > worst) worst = er / mx;
+    }
+    printf("  %-16s %d pairs of %d experts: grouped %s one by one, worst relative error %.2e against the float reference\n",
+           "NVFP4 SiTU", NP, NE, diff ? "DIFFERS from" : "the same bits as", worst);
+    CHECK(!diff, "host pairs SiTU: the grouped pairs are not the bits of each on its own");
+    CHECK(worst < tol, "host pairs SiTU: relative error %.3g", worst);
+    free(x); free(gs); free(hs); free(all); free(one); free(hr);
+    for (int e = 0; e < NE; e++) { mat_free(&xe[e].g); mat_free(&xe[e].u); mat_free(&xe[e].d); }
+}
+
 /* the report's "hybrid: N steps, P host pool pairs": P, ~0 without the part */
 static unsigned long long hy_pairs(const char *line) {
     const char *p = strstr(line, "| hybrid: ");
@@ -1855,7 +1908,7 @@ int main(int argc, char **argv) {
     const char *spv = argc > 1 ? argv[1] : coli_vk_shader_path(buf, sizeof buf);
     if (argc > 2 && !strcmp(argv[2], "host-pairs")) {   /* the CPU's integer form: no device, GQ_EXACT unread */
         unsetenv("GQ_EXACT");
-        printf("host pairs, the integer form:\n"); host_pairs_case(5e-2);
+        printf("host pairs, the integer form:\n"); host_pairs_case(5e-2); host_pairs_situ_case(5e-2);
         printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);
         return fails != 0;
     }
@@ -1896,7 +1949,7 @@ int main(int argc, char **argv) {
     hybrid_case((VktFmt){VKT_SRC_I8_ROW, 0}, (VktFmt){VKT_SRC_I8_ROW, 0}, "int8");
     v4_hybrid_case();
     printf("pool copy:\n"); pool_copy_case();
-    printf("host pairs:\n"); host_pairs_case(2e-3);
+    printf("host pairs:\n"); host_pairs_case(2e-3); host_pairs_situ_case(2e-3);
     ColiVkPoolStats ps, px; coli_vk_pool_stats(1, &ps); coli_vk_pool_stats(4, &px);
     CHECK(ps.live == 0 && px.live == 0, "%d + %d tier ranges still live after every shutdown", ps.live, px.live);
     coli_vk_shutdown();   /* with staged uploads: where the experts were ("[VK] memory at exit") */
