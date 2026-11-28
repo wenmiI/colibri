@@ -1,0 +1,41 @@
+#version 450
+// vk_chain.c's vkc_copy_regions_q4: float32 rows of src into an int4 K or V ring (KV4, vkc_relattn_kv4), a
+// workgroup a region of cp2's grid (chain_cp2q8.comp's; each region one row of len floats, len <= 256 and a
+// multiple of 32, its dst a multiple of len). Each group of 32 values has its scale, its largest magnitude / 7,
+// and a code round(x / scale) in [-7, 7] stored + 8, eight codes a word (the first in the low nibble); the
+// scale's float bits at word sbase + dst / 32, after every row's codes. A group of zeros has scale 0, codes 8.
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) readonly buffer SB { float src[]; };
+layout(std430, binding = 1) buffer DB { uint dst[]; };
+
+layout(push_constant) uniform P {
+    uint d0, s0; int dh, sh, dq, sq; uint len, per, n;
+    uint sbase;
+} p;
+
+shared float red[32];
+
+void main() {
+    const uint i = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (i >= p.n) return;   // the whole workgroup
+    const uint q = i / p.per, h = i % p.per, t = gl_LocalInvocationID.x;
+    const int d = int(p.d0) + int(q) * p.dq + int(h) * p.dh, s = int(p.s0) + int(q) * p.sq + int(h) * p.sh;
+    const bool on = 8u * t < p.len;
+    vec4 a = vec4(0.0), b = vec4(0.0);
+    if (on) {
+        const int k = s + 8 * int(t);
+        a = vec4(src[k], src[k + 1], src[k + 2], src[k + 3]);
+        b = vec4(src[k + 4], src[k + 5], src[k + 6], src[k + 7]);
+    }
+    red[t] = max(max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w))), max(max(abs(b.x), abs(b.y)), max(abs(b.z), abs(b.w))));
+    barrier();
+    const uint g0 = t & ~3u;   // the four threads of this thread's group of 32 values
+    const float gmax = max(max(red[g0], red[g0 + 1]), max(red[g0 + 2], red[g0 + 3])), inv = gmax > 0.0 ? 7.0 / gmax : 0.0;
+    if (on) {
+        const ivec4 ca = clamp(ivec4(roundEven(a * inv)), ivec4(-7), ivec4(7)) + 8, cb = clamp(ivec4(roundEven(b * inv)), ivec4(-7), ivec4(7)) + 8;
+        dst[uint(d) / 8u + t] = uint(ca.x) | (uint(ca.y) << 4) | (uint(ca.z) << 8) | (uint(ca.w) << 12) |
+                                (uint(cb.x) << 16) | (uint(cb.y) << 20) | (uint(cb.z) << 24) | (uint(cb.w) << 28);
+        if ((t & 3u) == 0u) dst[p.sbase + uint(d) / 32u + t / 4u] = floatBitsToUint(gmax / 7.0);
+    }
+}

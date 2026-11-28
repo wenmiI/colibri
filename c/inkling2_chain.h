@@ -153,8 +153,25 @@ static int ink2c_kv8_want(void) {
     if (on < 0) { const char *e = getenv("COLI_VK_KV8"); on = e && *e == '1'; }
     return on;
 }
-/* a K or V mirror's bytes a (row, KV head) as the plan counts them: int8 and its scale, float16 or float32 */
+/* COLI_KV_PLAN_SHARE: the share of the device's free memory the mirrors planned for the whole context may take
+ * (0.5; above it, the start's horizon and the growth). A long context on a small card wants more of it: Inkling-2-Mini
+ * at 524288 tokens in int8 takes 8.8 GiB of the 15 an RX 9060 XT has free, and the tier the rest. */
+static double ink2c_plan_share(void) {
+    static double v = -1;
+    if (v < 0) { const char *e = getenv("COLI_KV_PLAN_SHARE"); v = e && atof(e) > 0 && atof(e) < 1 ? atof(e) : 0.5; }
+    return v;
+}
+/* COLI_VK_KV4=1: the K/V mirrors in int4 with a scale a group of 32 (vk_chain.h's KV4, kv8.h), before int8 and
+ * float16, where the device takes them and every head dim is a multiple of 32: 80 bytes a row of 128 against
+ * float16's 256, so a million positions of Inkling-2-Mini's eight global state layers in about 5.4 GiB. */
+static int ink2c_kv4_want(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_KV4"); on = e && *e == '1'; }
+    return on;
+}
+/* a K or V mirror's bytes a (row, KV head) as the plan counts them: int4, int8 and their scales, float16 or float32 */
 static size_t ink2c_kvrow_plan(int hd) {
+    if (ink2c_kv4_want() && hd % 32 == 0 && (!vkc_ready() || vkc_relattn_kv4_ready())) return (size_t)hd / 2 + (size_t)hd / 8;
     if (ink2c_kv8_want() && hd % 4 == 0 && (!vkc_ready() || vkc_relattn_kv8_ready())) return (size_t)hd + 4;
     return (size_t)hd * ink2c_kves_plan();
 }
@@ -173,7 +190,7 @@ static size_t ink2c_plan_bytes(const Model *m) {
         const int full = ink_ctx_max() + 8;
         size_t kvb = 0;
         for (int v = 0; v < c->n_state; v++) kvb += 2 * (size_t)L_KV(c, v) * (size_t)kv_ring_rows(c, v, full) * ink2c_kvrow_plan(L_HD(c, v));
-        if (kvb <= vkc_dev_avail() / 2) { t = full; g_ink_kv_plan_t = full; }
+        if (kvb <= vkc_dev_avail() * ink2c_plan_share()) { t = full; g_ink_kv_plan_t = full; }
     }
     for (int v = c->n_layers; v < c->n_state; v++) {                   /* the loop's later passes' state */
         size_t kvo = (size_t)L_KV(c, v) * L_HD(c, v);
@@ -405,19 +422,22 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m) {
     if (ch->max_t == m->max_t && ch->hostK == m->K) return 1;
     if (!ch->kvh_set) {   /* int8 mirrors where asked (COLI_VK_KV8, every head dim a multiple of 4), else float16
                            * where the device takes them (every head dim even): kvh 2, 1, or 0 for float32 */
-        int even = 1, four = 1;
-        for (int i = 0; i < ch->NS; i++) { even &= L_HD(c, i) % 2 == 0; four &= L_HD(c, i) % 4 == 0; }
-        ch->kvh = ink2c_kv8_want() && four && vkc_relattn_kv8_ready() ? 2 : ink2c_kvh_want() && even && vkc_relattn_kv16_ready() ? 1 : 0;
+        int even = 1, four = 1, t32 = 1;
+        for (int i = 0; i < ch->NS; i++) { even &= L_HD(c, i) % 2 == 0; four &= L_HD(c, i) % 4 == 0; t32 &= L_HD(c, i) % 32 == 0; }
+        ch->kvh = ink2c_kv4_want() && t32 && vkc_relattn_kv4_ready() ? 3 : ink2c_kv8_want() && four && vkc_relattn_kv8_ready() ? 2 :
+                  ink2c_kvh_want() && even && vkc_relattn_kv16_ready() ? 1 : 0;
         ch->kvh_set = 1;
         if (ch->kvh == 2) fprintf(stderr, "[VK] inkling2 chain: K/V mirrors in int8 with a scale a row (COLI_VK_KV8)\n");
+        if (ch->kvh == 3) fprintf(stderr, "[VK] inkling2 chain: K/V mirrors in int4 with a scale a group of 32 (COLI_VK_KV4)\n");
     }
-    vkc_relattn_kv16(ch->kvh == 1); vkc_relattn_kv8(ch->kvh == 2);
+    vkc_relattn_kv16(ch->kvh == 1); vkc_relattn_kv8(ch->kvh == 2); vkc_relattn_kv4(ch->kvh == 3);
     for (int i = 0; i < ch->NS; i++) {
         vkc_free(ch->kc[i]); vkc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
         int cap = kv_ring_rows(c, i, m->max_t), hd = L_HD(c, i), KV = L_KV(c, i);
         ch->cap[i] = cap;
         ch->dlo[i] = 0; ch->dhi[i] = cap < m->max_t ? m->max_t : m->kv_len;   /* a ring: every row; else the positions held */
-        size_t nb = ch->kvh == 2 ? (size_t)KV * cap * (hd + 4) : (size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float));
+        size_t nb = ch->kvh == 3 ? (size_t)KV * cap * (hd / 2 + hd / 8) : ch->kvh == 2 ? (size_t)KV * cap * (hd + 4) :
+                    (size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float));
         ch->kc[i] = ink2c_dev_buf(nb);
         ch->vc[i] = ink2c_dev_buf(nb);
         if (!ch->kc[i] || !ch->vc[i]) { ch->max_t = 0; ch->hostK = NULL; return 0; }
@@ -476,7 +496,19 @@ static int ink2c_push_state(Ink2Chain *ch, Model *m) {
             int row = t % cap, run = ch->dhi[i] - t < cap - row ? ch->dhi[i] - t : cap - row;
             for (int h = 0; h < KV && ok; h++) {
                 size_t off = ((size_t)h * cap + row) * hd;
-                if (ch->kvh == 2) {   /* the host's rows in int8, the codes at a quarter of the offset, the rows' scales
+                if (ch->kvh == 3) {   /* the host's rows in int4, the codes at an eighth of the offset, the groups' scales
+                                     * after every row's codes (KV * cap * hd / 8 floats in) */
+                    const size_t sbase = (size_t)KV * cap * hd / 8, ng = (size_t)run * hd / 32;
+                    float *sk = malloc(ng * 2 * sizeof(float) + (size_t)run * hd), *sv = sk ? sk + ng : NULL;
+                    uint8_t *qk = sk ? (uint8_t *)(sv + ng) : NULL, *qv = qk ? qk + (size_t)run * hd / 2 : NULL;
+                    ok = sk != NULL;
+                    if (ok) {
+                        kv4_pack_rows(qk, sk, m->K[i] + off, run, hd); kv4_pack_rows(qv, sv, m->V[i] + off, run, hd);
+                        ok = vkc_write(ch->kc[i], off / 8, qk, (size_t)run * hd / 2) && vkc_write(ch->kc[i], sbase + off / 32, sk, ng * sizeof(float)) &&
+                             vkc_write(ch->vc[i], off / 8, qv, (size_t)run * hd / 2) && vkc_write(ch->vc[i], sbase + off / 32, sv, ng * sizeof(float));
+                    }
+                    free(sk);
+                } else if (ch->kvh == 2) {   /* the host's rows in int8, the codes at a quarter of the offset, the rows' scales
                                      * after every row's codes (KV * cap * hd / 4 floats in) */
                     const size_t sbase = (size_t)KV * cap * hd / 4;
                     float *sk = malloc((size_t)run * 2 * sizeof(float) + (size_t)run * hd * 2), *sv = sk ? sk + run : NULL;
@@ -595,8 +627,9 @@ static int ink2c_attention(Ink2Chain *ch, Model *m, int i, int v, int sep, int n
         rk[(s - s0) * KV + h] = (VkcRegion){dst, src, (size_t)hd};
         rv[(s - s0) * KV + h] = (VkcRegion){dst, vs + src, (size_t)hd};
     }
-    const uint32_t sb8 = (uint32_t)((size_t)KV * cap * hd / 4);   /* KV8: the rows' scales after every row's codes */
-    ok = (ch->kvh == 2 ? vkc_copy_regions_q8(ch->kc[v], ch->kvs, rk, nr, sb8) && vkc_copy_regions_q8(ch->vc[v], ch->kvs, rv, nr, sb8)
+    const uint32_t sb8 = (uint32_t)((size_t)KV * cap * hd / 4), sb4 = (uint32_t)((size_t)KV * cap * hd / 8);   /* the scales after the codes */
+    ok = (ch->kvh == 3 ? vkc_copy_regions_q4(ch->kc[v], ch->kvs, rk, nr, sb4) && vkc_copy_regions_q4(ch->vc[v], ch->kvs, rv, nr, sb4)
+          : ch->kvh == 2 ? vkc_copy_regions_q8(ch->kc[v], ch->kvs, rk, nr, sb8) && vkc_copy_regions_q8(ch->vc[v], ch->kvs, rv, nr, sb8)
           : ch->kvh ? vkc_copy_regions_h(ch->kc[v], ch->kvs, rk, nr) && vkc_copy_regions_h(ch->vc[v], ch->kvs, rv, nr)
                     : vkc_copy_regions(ch->kc[v], ch->kvs, rk, nr) && vkc_copy_regions(ch->vc[v], ch->kvs, rv, nr)) &&
          vkc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) && vkc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo);

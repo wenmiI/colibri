@@ -40,6 +40,7 @@ layout(std430, binding = 2) readonly buffer VB { float vc[]; };
 // KV16: the ring's K and V float16, two a word (vk_chain.c, vkc_relattn_kv16); the step's own rows stay float32
 layout(constant_id = 0) const bool KV16 = false;
 layout(constant_id = 1) const bool KV8 = false;
+layout(constant_id = 2) const bool KV4 = false;
 layout(std430, binding = 1) readonly buffer KBH { uint kch[]; };
 layout(std430, binding = 2) readonly buffer VBH { uint vch[]; };
 layout(std430, binding = 3) writeonly buffer OB { float o[]; };
@@ -62,11 +63,16 @@ layout(push_constant) uniform P {
 // row's scale (float bits) after every row's codes, at word (KVH * cap * hd) / 4: a value is its code
 // times its row's scale (vk_chain.c, vkc_relattn_kv8; vkc_copy_regions_q8 writes them). k_off and v_off 0.
 float q8f(uint w, int i, uint sc) { return float(bitfieldExtract(int(w), 8 * (i & 3), 8)) * uintBitsToFloat(sc); }
+// KV4: the ring's K and V int4, eight codes a word (the first in the low nibble, each stored + 8), then a scale
+// (float bits) a group of 32 values after every row's codes, at word (KVH * cap * hd) / 8 (vkc_copy_regions_q4)
+float q4f(uint w, int i, uint sc) { return float(int((w >> (4 * (i & 7))) & 15u) - 8) * uintBitsToFloat(sc); }
 float kf(int i) {
+    if (KV4) return q4f(kch[i >> 3], i, kch[((p.KVH * p.cap * p.hd) >> 3) + (i >> 5)]);
     if (KV8) return q8f(kch[i >> 2], i, kch[((p.KVH * p.cap * p.hd) >> 2) + i / p.hd]);
     return KV16 ? unpackHalf2x16(kch[i >> 1])[i & 1] : kc[i];
 }
 float vf(int i) {
+    if (KV4) return q4f(vch[i >> 3], i, vch[((p.KVH * p.cap * p.hd) >> 3) + (i >> 5)]);
     if (KV8) return q8f(vch[i >> 2], i, vch[((p.KVH * p.cap * p.hd) >> 2) + i / p.hd]);
     return KV16 ? unpackHalf2x16(vch[i >> 1])[i & 1] : vc[i];
 }

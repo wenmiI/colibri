@@ -11,7 +11,7 @@
 // The partials [m, l, acc[hd]] at (((s0 + s) * H + h) * nc + c) * (hd + 2), as mode 1 writes them; mode 2
 // joins them. The sums go in another order than mode 1's, so the two agree to rounding.
 // The ring (KVF): 0 float32 (k_off and v_off multiples of 4), 1 float16 (multiples of 8), 2 int8 with a
-// scale a row after every row's codes (KV8, offsets 0). Limits: hd <= 128 and a multiple of 16, d_rel <= 64,
+// scale a row after every row's codes (KV8, offsets 0), 3 int4 with a scale a group of 32 (KV4, offsets 0). Limits: hd <= 128 and a multiple of 16, d_rel <= 64,
 // G <= 4.
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const int G = 3;
@@ -54,6 +54,10 @@ float dot8(int g, int d, vec4 a, vec4 b) {
            qs[o + 4] * b.x + qs[o + 5] * b.y + qs[o + 6] * b.z + qs[o + 7] * b.w;
 }
 vec4 h4(uint x, uint y) { return vec4(unpackHalf2x16(x), unpackHalf2x16(y)); }
+vec4 n4(uint w, int sh) {   // four int4 codes from bit sh, each stored + 8
+    return vec4(float(int((w >> sh) & 15u) - 8), float(int((w >> (sh + 4)) & 15u) - 8),
+                float(int((w >> (sh + 8)) & 15u) - 8), float(int((w >> (sh + 12)) & 15u) - 8));
+}
 vec4 b4(uint w) {
     return vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
                 float(bitfieldExtract(int(w), 16, 8)), float(bitfieldExtract(int(w), 24, 8)));
@@ -98,6 +102,15 @@ void main() {
                 }
                 const float ksc = uintBitsToFloat(kw[((p.KVH * p.cap * hd) >> 2) + row]);
                 for (int g = 0; g < G; g++) a[g] *= ksc;
+            } else if (KVF == 3) {
+                const int b = (row * hd) >> 5, sb = (p.KVH * p.cap * hd) >> 3;
+                for (int j = 0; j < hd / 32; j++) {
+                    const uvec4 w = ku4[b + j];
+                    const float gs = uintBitsToFloat(kw[sb + b + j]);
+                    for (int g = 0; g < G; g++)
+                        a[g] += gs * (dot8(g, 32 * j, n4(w.x, 0), n4(w.x, 16)) + dot8(g, 32 * j + 8, n4(w.y, 0), n4(w.y, 16)) +
+                                      dot8(g, 32 * j + 16, n4(w.z, 0), n4(w.z, 16)) + dot8(g, 32 * j + 24, n4(w.w, 0), n4(w.w, 16)));
+                }
             } else {
                 const int b = (p.k_off + row * hd) >> 2;
                 for (int j = 0; j < hd / 8; j++) {
@@ -160,6 +173,11 @@ void main() {
                     const uint w = vw[(row * hd + d) >> 2];
                     const int sh = 8 * (d & 3);
                     v = vec2(float(bitfieldExtract(int(w), sh, 8)), float(bitfieldExtract(int(w), sh + 8, 8))) * uintBitsToFloat(vw[vsb + row]);
+                } else if (KVF == 3) {
+                    const uint w = vw[(row * hd + d) >> 3];
+                    const int sh = 4 * (d & 7);
+                    v = vec2(float(int((w >> sh) & 15u) - 8), float(int((w >> (sh + 4)) & 15u) - 8)) *
+                        uintBitsToFloat(vw[((p.KVH * p.cap * hd) >> 3) + ((row * hd + d) >> 5)]);
                 } else v = vec2(vf1[p.v_off + row * hd + d], vf1[p.v_off + row * hd + d + 1]);
             } else {
                 const int vb = p.vs_off + (-1 - row) * p.kv_row + kvh * hd + d;

@@ -453,6 +453,13 @@ int  vkc_relattn_kv16_ready(void);
 int  vkc_relattn_kv8(int on);
 int  vkc_relattn_kv8_ready(void);
 int  vkc_copy_regions_q8(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n, uint32_t sbase);
+/* The rings' K and V in int4 (KV4, before KV8 and KV16): eight codes a word (each stored + 8), then a float scale
+ * a group of 32 values after every row's codes, at word sbase = KVH * cap * hd / 8 (offsets 0); a value is
+ * (code - 8) times its group's scale (kv8.h's kv4_pack_rows). vkc_copy_regions_q4 as _q8, rows of a multiple of
+ * 32 floats. */
+int  vkc_relattn_kv4(int on);
+int  vkc_relattn_kv4_ready(void);
+int  vkc_copy_regions_q4(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n, uint32_t sbase);
 /* COLI_VK_RELATTN_TILE_DEC (off): the split decode's partials on chain_relattn_tile.comp (a KV head's query
  * heads a workgroup, the same bits as mode 1); on >= 0 sets it (tests), returns the one before */
 int  vkc_relattn_tile_dec(int on);

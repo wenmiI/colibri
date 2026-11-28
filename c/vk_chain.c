@@ -3604,29 +3604,38 @@ static VkPipeline kx_pipe(int k) {
 }
 /* chain_relattn_tile.comp (a prompt chunk's rows, vkc_relattn below): a pipeline per (G, ND), its
  * specialization constants, G = H / KVH from 1 to 4, ND 1 for hd <= 128 and 2 for hd <= 256 */
-static struct { VkShaderModule mod; VkPipeline pipe[4][2][2][3]; int tried, ptried[4][2][2][3]; VkPipeline rel16, rel8; int rel16_tried, rel8_tried;
-                VkShaderModule q8mod; VkPipeline q8; int q8_tried; } g_kt[2];
+static struct { VkShaderModule mod; VkPipeline pipe[4][2][2][4]; int tried, ptried[4][2][2][4]; VkPipeline rel16, rel8, rel4; int rel16_tried, rel8_tried, rel4_tried;
+                VkShaderModule q8mod, q4mod; VkPipeline q8, q4; int q8_tried, q4_tried; } g_kt[2];
 static int g_relattn_kv16;   /* vkc_relattn_kv16: the rings' K and V float16 */
 static int g_relattn_kv8;    /* vkc_relattn_kv8: int8 with a scale a row (before kv16 where both are set) */
+static int g_relattn_kv4;    /* vkc_relattn_kv4: int4 with a scale a group of 32 (before kv8 and kv16) */
 /* chain_relattn_dec.comp (vkc_relattn's split decode): a pipeline per (G, the ring's form) */
-static struct { VkShaderModule mod; VkPipeline pipe[4][3]; int tried, ptried[4][3]; } g_kdec[2];
+static struct { VkShaderModule mod; VkPipeline pipe[4][4]; int tried, ptried[4][4]; } g_kdec[2];
 #define KDEC (g_kdec[g_kd])
 #define KRT (g_kt[g_kd])
 #define RELATTN_TILE_SHARED ((4096 + 24 * 16 + 24 * 128 + 4 * 24) * 4)   /* the shader's shared arrays */
 static VkPipeline kt_pipe(int G, int nd, int split) {
-    const int h = g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
+    const int h = g_relattn_kv4 ? 3 : g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
     if (G < 1 || G > 4 || nd < 1 || nd > 2 || split < 0 || split > 1 || !vkc_ready()) return VK_NULL_HANDLE;
     if (KRT.pipe[G - 1][nd - 1][split][h] || KRT.ptried[G - 1][nd - 1][split][h]) return KRT.pipe[G - 1][nd - 1][split][h];
     KRT.ptried[G - 1][nd - 1][split][h] = 1;
     if (!KRT.tried) { KRT.tried = 1; KRT.mod = load_module(KC.core.spv_path, "chain_relattn_tile.spv"); }
     if (!KRT.mod || kc_shared_limit() < RELATTN_TILE_SHARED) return VK_NULL_HANDLE;
-    int32_t v[5] = {G, nd, split, h == 1, h == 2};
-    VkSpecializationMapEntry me[5] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}};
-    VkSpecializationInfo si = {5, me, sizeof v, v};
+    int32_t v[6] = {G, nd, split, h == 1, h == 2, h == 3};
+    VkSpecializationMapEntry me[6] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}, {5, 20, 4}};
+    VkSpecializationInfo si = {6, me, sizeof v, v};
     return KRT.pipe[G - 1][nd - 1][split][h] = make_pipe(KRT.mod, &si);
 }
-/* chain_relattn.comp itself: its float32 pipeline (kx_pipe), or KV16's, or KV8's */
+/* chain_relattn.comp itself: its float32 pipeline (kx_pipe), or KV16's, KV8's or KV4's */
 static VkPipeline rel_pipe(void) {
+    if (g_relattn_kv4) {
+        if (KRT.rel4 || KRT.rel4_tried || !kx_pipe(1)) return KRT.rel4;
+        KRT.rel4_tried = 1;
+        const VkBool32 on[3] = {VK_FALSE, VK_FALSE, VK_TRUE};   /* KV16, KV8 off, KV4 on */
+        VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+        VkSpecializationInfo si = {3, me, sizeof on, on};
+        return KRT.rel4 = make_pipe(KX.mod[1], &si);
+    }
     if (g_relattn_kv8) {
         if (KRT.rel8 || KRT.rel8_tried || !kx_pipe(1)) return KRT.rel8;
         KRT.rel8_tried = 1;
@@ -3649,9 +3658,9 @@ int vkc_relattn_kv16(int on) {
     return was;
 }
 int vkc_relattn_kv16_ready(void) {
-    int was = vkc_relattn_kv16(1), w8 = vkc_relattn_kv8(0);
+    int was = vkc_relattn_kv16(1), w8 = vkc_relattn_kv8(0), w4 = vkc_relattn_kv4(0);
     VkPipeline p = rel_pipe();
-    vkc_relattn_kv16(was); vkc_relattn_kv8(w8);
+    vkc_relattn_kv16(was); vkc_relattn_kv8(w8); vkc_relattn_kv4(w4);
     return p != VK_NULL_HANDLE && vkc_kvh_ready();
 }
 int vkc_relattn_kv8(int on) {
@@ -3667,10 +3676,55 @@ static VkPipeline q8_pipe(void) {
     return KRT.q8;
 }
 int vkc_relattn_kv8_ready(void) {
-    int was = vkc_relattn_kv8(1);
+    int was = vkc_relattn_kv8(1), w4 = vkc_relattn_kv4(0);
     VkPipeline p = rel_pipe();
-    vkc_relattn_kv8(was);
+    vkc_relattn_kv8(was); vkc_relattn_kv4(w4);
     return p != VK_NULL_HANDLE && q8_pipe() != VK_NULL_HANDLE;
+}
+int vkc_relattn_kv4(int on) {
+    int was = g_relattn_kv4;
+    if (on >= 0) g_relattn_kv4 = on != 0;
+    return was;
+}
+/* chain_cp2q4.comp, made on first use */
+static VkPipeline q4_pipe(void) {
+    if (KRT.q4 || KRT.q4_tried || !vkc_ready()) return KRT.q4;
+    KRT.q4_tried = 1;
+    if ((KRT.q4mod = load_module(KC.core.spv_path, "chain_cp2q4.spv"))) KRT.q4 = make_pipe(KRT.q4mod, NULL);
+    return KRT.q4;
+}
+int vkc_relattn_kv4_ready(void) {
+    int was = vkc_relattn_kv4(1);
+    VkPipeline p = rel_pipe();
+    vkc_relattn_kv4(was);
+    return p != VK_NULL_HANDLE && q4_pipe() != VK_NULL_HANDLE;
+}
+int vkc_copy_regions_q4(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n, uint32_t sbase) {
+    VkcFrame *f = open_frame();
+    if (!f || KC.lost || dst == src) return 0;
+    if (n < 1) return 1;
+    VkPipeline qp = q4_pipe();
+    if (!qp) return 0;
+    for (int i = 0; i < n; i++)
+        if (!r[i].n || r[i].n > 256 || r[i].n % 32 || r[i].dst % r[i].n || (r[i].dst + r[i].n) / 2 > (size_t)sbase * 4 ||
+            ((size_t)sbase + (r[i].dst + r[i].n) / 32) * 4 > dst->bytes || (r[i].src + r[i].n) * 4 > src->bytes) {
+            fprintf(stderr, "[VK] chain: int4 copy region out of range\n"); return 0;
+        }
+    for (int i = 0; i < n; ) {
+        int k = cp2_run(r + i, n - i);
+        struct { VkcCp2 g; uint32_t sbase; } x;
+        if (!cp2_grid(r + i, k, &x.g, 2)) {
+            k = 1;
+            x.g = (VkcCp2){(uint32_t)r[i].dst, (uint32_t)r[i].src, 0, 0, 0, 0, (uint32_t)r[i].n, 1, 1};
+        }
+        x.sbase = sbase;
+        KC.kind = PK_COPY;
+        VkcBind bd[2] = {B(src, 0), B(dst, 1)};
+        uint32_t gx, gy; grid(x.g.n, &gx, &gy);
+        if (x.g.n && x.g.len && !record(qp, bd, 2, &x, sizeof x, gx, gy, 1)) return 0;
+        i += k;
+    }
+    return 1;
 }
 int vkc_copy_regions_q8(VkcBuf *dst, VkcBuf *src, const VkcRegion *r, int n, uint32_t sbase) {
     VkcFrame *f = open_frame();
@@ -3713,12 +3767,15 @@ static void kx_shutdown(void) {
         if (KX.mod[k]) vkDestroyShaderModule(KC.dev, KX.mod[k], NULL);
     }
     memset(&KX, 0, sizeof KX);
-    for (int g = 0; g < 4; g++) for (int n = 0; n < 2; n++) for (int t = 0; t < 2; t++) for (int h = 0; h < 3; h++)
+    for (int g = 0; g < 4; g++) for (int n = 0; n < 2; n++) for (int t = 0; t < 2; t++) for (int h = 0; h < 4; h++)
         if (KRT.pipe[g][n][t][h]) vkDestroyPipeline(KC.dev, KRT.pipe[g][n][t][h], NULL);
     if (KRT.rel16) vkDestroyPipeline(KC.dev, KRT.rel16, NULL);
     if (KRT.rel8) vkDestroyPipeline(KC.dev, KRT.rel8, NULL);
+    if (KRT.rel4) vkDestroyPipeline(KC.dev, KRT.rel4, NULL);
+    if (KRT.q4) vkDestroyPipeline(KC.dev, KRT.q4, NULL);
+    if (KRT.q4mod) vkDestroyShaderModule(KC.dev, KRT.q4mod, NULL);
     if (KRT.q8) vkDestroyPipeline(KC.dev, KRT.q8, NULL);
-    for (int g = 0; g < 4; g++) for (int f = 0; f < 3; f++) if (KDEC.pipe[g][f]) vkDestroyPipeline(KC.dev, KDEC.pipe[g][f], NULL);
+    for (int g = 0; g < 4; g++) for (int f = 0; f < 4; f++) if (KDEC.pipe[g][f]) vkDestroyPipeline(KC.dev, KDEC.pipe[g][f], NULL);
     if (KDEC.mod) vkDestroyShaderModule(KC.dev, KDEC.mod, NULL);
     memset(&KDEC, 0, sizeof KDEC);
     if (KRT.q8mod) vkDestroyShaderModule(KC.dev, KRT.q8mod, NULL);
@@ -3815,7 +3872,7 @@ int vkc_relattn_dec(int on) {
     return was;
 }
 static VkPipeline kdec_pipe(int G, int kvf) {
-    if (G < 1 || G > 4 || kvf < 0 || kvf > 2 || !vkc_ready()) return VK_NULL_HANDLE;
+    if (G < 1 || G > 4 || kvf < 0 || kvf > 3 || !vkc_ready()) return VK_NULL_HANDLE;
     if (KDEC.pipe[G - 1][kvf] || KDEC.ptried[G - 1][kvf]) return KDEC.pipe[G - 1][kvf];
     KDEC.ptried[G - 1][kvf] = 1;
     if (!KDEC.tried) { KDEC.tried = 1; KDEC.mod = load_module(KC.core.spv_path, "chain_relattn_dec.spv"); }
@@ -3842,8 +3899,8 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
             VkcBind b2[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(g_relattn_part, 0), B(r, 0), B(relp, 0), B(tau, 0)};
             /* the tiles: a workgroup a KV head and tile with its query heads (chain_relattn_tile.comp SPLIT),
              * the same partials as mode 1's */
-            const int G = p->H / p->KVH, kvf = g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
-            const int al = kvf == 2 ? !p->k_off && !p->v_off : kvf == 1 ? p->k_off % 8 == 0 && p->v_off % 8 == 0 : p->k_off % 4 == 0;
+            const int G = p->H / p->KVH, kvf = g_relattn_kv4 ? 3 : g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
+            const int al = kvf >= 2 ? !p->k_off && !p->v_off && (kvf == 2 || p->hd % 32 == 0) : kvf == 1 ? p->k_off % 8 == 0 && p->v_off % 8 == 0 : p->k_off % 4 == 0;
             VkPipeline dp = G <= 4 && p->hd <= 128 && p->hd % 16 == 0 && p->d_rel <= 64 && al && vkc_relattn_dec(-1) ? kdec_pipe(G, kvf) : VK_NULL_HANDLE;
             VkPipeline sp = !dp && G <= 4 && vkc_relattn_tile_dec(-1) ? kt_pipe(G, p->hd > 128 ? 2 : 1, 1) : VK_NULL_HANDLE;
             if (dp) {
