@@ -2898,12 +2898,24 @@ static void ink_tier_warm(Model *m, const char *engine) {
         m->npin = most;
     }
 }
-/* Inkling-2 keeps the tier's host pool off unless asked (COLI_VK_TIER_HOST=1 or _GB): the pool
- * is sized from the RAM the expert cache was sized from, and on Inkling-2-Small int4 g64 (62 GB
+/* Inkling-2 on CUDA keeps the tier's host pool off unless asked (COLI_VK_TIER_HOST=1 or _GB): the
+ * pool is sized from the RAM the expert cache was sized from, and on Inkling-2-Small int4 g64 (62 GB
  * of RAM, a 24 GB card, 64 tokens a prompt) the RAM cache it shrank lost more than the device
- * gained: CUDA 1.27-1.29 tok/s with it, 1.60-1.61 without; Vulkan 1.33-1.41 and 1.26-1.63. */
-static void ink2_host_pool_default(const Cfg *c) {
-    if (!c->v2 || getenv("COLI_VK_TIER_HOST") || getenv("COLI_VK_TIER_HOST_GB")) return;
+ * gained: CUDA 1.27-1.29 tok/s with it, 1.60-1.61 without; Vulkan 1.33-1.41 and 1.26-1.63.
+ * On Vulkan the pool is on where it holds every expert the device leaves (VktConfig.host_whole):
+ * then it takes no RAM the cache was given, and the dense chain runs every layer's experts in its
+ * frame, where without it a layer of which the device lacks one ends the frame for the host.
+ * Inkling-2-Mini UD-Q4_K_XL on an RX 9060 XT 16 GB (2464 of 3072 experts on the card): 12.3 tok/s
+ * decoding with the pool off, 31.9 with it (docs/experiments/ink2-vk-host-pool-2026-11-27). Its blocks are the driver's (COLI_VK_HOST_POOL_IMPORT=0):
+ * SiTU has no hybrid steps, so the CPU never reads them, and there the device read the process's
+ * imported pages at a third of the speed (10.4 tok/s). */
+static void ink2_host_pool_default(const Cfg *c, int vulkan) {
+    if (!c->v2) return;
+    if (vulkan) {
+        if (!getenv("COLI_VK_HOST_POOL_IMPORT")) setenv("COLI_VK_HOST_POOL_IMPORT", "0", 1);
+        return;
+    }
+    if (getenv("COLI_VK_TIER_HOST") || getenv("COLI_VK_TIER_HOST_GB")) return;
     setenv("COLI_VK_TIER_HOST", "0", 1);
     fprintf(stderr, "%s tier inkling: Inkling-2 keeps the host pool off, the RAM to the expert cache "
                     "(COLI_VK_TIER_HOST=1 turns it on)\n", XT_TAG);
@@ -2968,7 +2980,7 @@ static void ink_vk_tier_start(Model *m) {
                       : m->quant_bits ? 3*I*D + (2*I+D)*4 : 3*I*D*4;
         if (!m->gx) fd = f;
         g_ink_vk_slot_bytes = (size_t)slotb;
-        ink2_host_pool_default(c);
+        ink2_host_pool_default(c, 1);
         if (g_ink2c_want)
             fprintf(stderr, "[VK] inkling2 chain: %.2f GiB left beside the tier (the dense matrices %.2f, the chain's own "
                             "buffers %.2f: K/V mirrors of %d state layers at %d tokens, CTX_MAX)\n",
@@ -2982,6 +2994,7 @@ static void ink_vk_tier_start(Model *m) {
                         .max_rows = INK_VK_ROWS * c->topk,
                         .ram_reserve = (size_t)slotb * (size_t)m->cache[0].cap * (size_t)nsp,
                         .ram_floor = (size_t)slotb * (size_t)c->topk * (size_t)nsp, .ram_given = ink_vk_ram_given,
+                        .host_whole = c->v2,   /* ink2_host_pool_default */
                         .ram_later = ink_kv_later(m) + ink_ps_plan(),
                         .dense_bytes = ink_vk_dense_bytes(m),
                         .in_ram = ink_vk_in_ram, .ram_ctx = m,
@@ -3084,7 +3097,7 @@ static void ink_cu_tier_start(Model *m) {
     int64_t slotb = m->xq ? m->rb13*2*I + m->rb2*D + (m->ns13+m->ns2)*4
                   : m->quant_bits ? 3*I*D + (2*I+D)*4 : 3*I*D*4;
     g_ink_vk_slot_bytes = (size_t)slotb;
-    ink2_host_pool_default(c);
+    ink2_host_pool_default(c, 0);
     VktConfig vc = {.engine = "inkling", .layers = c->n_layers, .experts = c->n_experts,
                     .hidden = c->hidden, .inter = c->moe_inter, .topk = c->topk,
                     .gate_up = f, .down = fd, .layer_gate_up = lgu, .layer_down = ldn,
