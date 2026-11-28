@@ -833,6 +833,7 @@ static void test_sconv(int C, int CK) {
 /* H, KVH: the heads; every case runs on chain_relattn_tile.comp (H / KVH <= 4) and on mode 0, the
  * two the same bits */
 static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink, int H, int KVH) {
+    const int wcoop = vkc_relattn_coop(0);   /* the same-bits checks below are the tiles' and mode 0's; the matrix units' after them */
     int kvd = KVH * hd, T = pos_base + S, koff = 32, roff = 16, poff = 24, toff = 8, soff = toff + S + 3;
     float *q = fvec((size_t)S * H * hd, 1.f), *kt = fvec((size_t)T * kvd, 1.f), *vt = fvec((size_t)T * kvd, 1.f);
     float *r = fvec((size_t)S * H * dr, 0.5f), *relp = fvec((size_t)dr * ext, 0.5f), *tau = malloc(S * sizeof *tau);
@@ -919,6 +920,20 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
               "relattn KV16 S %d pos %d window %d hd %d heads %d/%d: err %.2e, tiles %.2e, %zu of %zu differ",
               S, pos_base, window, hd, H, KVH, e16, et16, d16, no);
         free(t16); free(kh); free(vh); vkc_free(khb); vkc_free(vhb);
+    }
+    /* the matrix units (chain_relattn_coop.comp, vkc_relattn_coop) on the float32 ring: within f16's rounding of the
+     * reference, on a device with cooperative matrices (where it does not run, nothing is checked) */
+    if (S >= 64 && dr <= 32 && (hd == 64 || hd == 128)) {
+        vkc_relattn_coop(1);
+        VkcStats c0; vkc_stats(&c0);
+        vkc_begin(); int okc = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+        VkcStats c1; vkc_stats(&c1);
+        vkc_relattn_coop(0);
+        if (c1.relattn_coop > c0.relattn_coop) {
+            double ec = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
+            CHECK(okc && ec < 5e-3, "relattn coop S %d pos %d window %d hd %d heads %d/%d: err %.2e", S, pos_base, window, hd, H, KVH, ec);
+            printf("  relattn coop S %d pos %d window %d hd %d sink %d: err %.2e against float32's reference\n", S, pos_base, window, hd, sink, ec);
+        }
     }
     /* the ring in int8 with a scale a row (vkc_relattn_kv8, kv8.h; its offsets 0): mode 0 and the tiles the same bits
      * again, the values within int8's rounding of the reference; and chain_cp2q8.comp writes a ring's float32 rows as
@@ -1080,6 +1095,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     }
     vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(sb); vkc_free(rb); vkc_free(pb); vkc_free(tb); vkc_free(ob);
     free(q); free(kt); free(vt); free(r); free(relp); free(tau); free(snk); free(ref); free(kr); free(vr); free(scr); free(rbuf); free(pbuf); free(tbuf);
+    vkc_relattn_coop(wcoop);
 }
 static void test_relattn_s(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink) {
     test_relattn_h(S, pos_base, window, cap, hd, dr, ext, sink, 4, 2);
@@ -1093,6 +1109,8 @@ static void test_relattn_tiles(void) {
     const unsigned saved = rng;   /* the later cases' inputs as before these */
     test_relattn_h(37, 0, 0, 64, 128, 16, 64, 1, 24, 8);          /* a first chunk, global */
     test_relattn_h(70, 1100, 1024, 1024, 128, 16, 1024, 1, 6, 2);  /* Inkling-2-Mini's window over a full ring */
+    test_relattn_h(130, 300, 0, 512, 128, 16, 1024, 1, 24, 8);     /* a prompt chunk of a global layer: the matrix units' */
+    test_relattn_h(96, 50, 0, 256, 64, 16, 64, 0, 8, 2);           /* the same at hd 64, no sink */
     test_relattn_h(45, 200, 64, 64, 128, 16, 64, 0, 3, 1);         /* t0 sliding by one a row, a wrapped ring */
     test_relattn_h(29, 5, 0, 64, 24, 4, 16, 1, 2, 2);              /* one head a KV head, odd dims, past ext */
     test_relattn_h(30, 300, 0, 400, 32, 8, 100, 0, 8, 4);          /* two heads a KV head */

@@ -466,6 +466,9 @@ int  vkc_relattn_tile_dec(int on);
 /* the split decode on chain_relattn_dec.comp (COLI_VK_RELATTN_DEC, on), before the tiles' SPLIT and mode 1; returns
  * the setting before, on -1 only reads it */
 int  vkc_relattn_dec(int on);
+/* a prompt chunk's rows (64 or more) on chain_relattn_coop.comp, the matrix units (COLI_VK_RELATTN_COOP, on): f16 tiles,
+ * mode 0's to f16 rounding; returns the setting before, on -1 only reads it */
+int  vkc_relattn_coop(int on);
 /* Inkling-2's ops (chain_ink2.comp, made on first use; inkling2_chain.h):
  *   vkc_ink2_mix   the attention residuals' mix of nb block states (b_off + s*b_row + e*D) and
  *                  the partial stream (x_off + s*x_row), each RMS-normalised without a weight,
@@ -969,6 +972,7 @@ typedef struct {
     unsigned long long moe_pipes;      /* chain_moe.comp's pipelines made (a driver's compile each: 20 minutes on a Radeon RX 580) */
     unsigned long long relattn_tile;   /* Inkling attention dispatches on chain_relattn_tile.comp */
     unsigned long long relattn_dec;    /* Inkling decode splits on chain_relattn_dec.comp */
+    unsigned long long relattn_coop;   /* Inkling prompt slices on chain_relattn_coop.comp */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* A chain's frame failed and the chain turns itself off: the device lost only when it said so; a frame refused for
