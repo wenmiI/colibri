@@ -163,7 +163,7 @@ static double ink2c_plan_share(void) {
 }
 /* COLI_VK_KV4=1: the K/V mirrors in int4 with a scale a group of 32 (vk_chain.h's KV4, kv8.h), before int8 and
  * float16, where the device takes them and every head dim is a multiple of 32: 80 bytes a row of 128 against
- * float16's 256, so a million positions of Inkling-2-Mini's eight global state layers in about 5.4 GiB. */
+ * float16's 256, so a million positions of Inkling-2-Mini's eight global state layers in about 10 GiB (float16's 32). */
 static int ink2c_kv4_want(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_VK_KV4"); on = e && *e == '1'; }

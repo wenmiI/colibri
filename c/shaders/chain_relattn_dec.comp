@@ -1,21 +1,29 @@
 #version 450
 // A decode step's split of vkc_relattn (S <= 8 rows over many positions, vk_chain.c): chain_relattn.comp's
-// mode 1 partials, from a workgroup a (KV head, row, chunk of 128 positions) with the KV head's G query
-// heads, so each K and V row of the chunk is read once for all of them, 16 bytes a load. Mode 1 has a
-// workgroup a query head, which reads every row G times, a value at a time.
-//   the scores: thread i the chunk's position i (from the row's t0, as mode 1 counts them), its K row
-//               whole against the G heads' queries in shared memory, the bias and tau as mode 1's;
-//   the softmax: each head's maximum and sum over the chunk (m from -inf, l from 0, as mode 1's);
-//   the weighted V: thread i the dims 2(i % 64) and 2(i % 64) + 1 of every head over half the chunk's
+// mode 1 partials, from a workgroup a (KV head, chunk of 128 positions) with the KV head's G query heads and,
+// on a layer without a window (mode 1 here), every row of the step: each K and V row of the chunk is read
+// once for all of them, 16 bytes a load, so a verify step's rows (INK2_MTP) cost one read of the ring, not
+// one a row. Mode 0 here: one row a workgroup (WorkGroupID.y), as a sliding layer's rows have windows of
+// their own. Mode 1 of chain_relattn.comp has a workgroup a (query head, row), every row read G * S times.
+//   the scores: thread i the chunk's position i (from the row's t0, as mode 1 counts them; t0 is 0 for every
+//               row without a window), its K row whole against the R rows' G heads' queries in shared memory,
+//               the bias and tau as mode 1's;
+//   the softmax: each (row, head)'s maximum and sum over the chunk (m from -inf, l from 0, as mode 1's), by
+//               subgroups;
+//   the weighted V: thread i the dims 2(i % 64) and 2(i % 64) + 1 of every (row, head) over half the chunk's
 //               positions (i / 64), the halves added.
 // The partials [m, l, acc[hd]] at (((s0 + s) * H + h) * nc + c) * (hd + 2), as mode 1 writes them; mode 2
 // joins them. The sums go in another order than mode 1's, so the two agree to rounding.
 // The ring (KVF): 0 float32 (k_off and v_off multiples of 4), 1 float16 (multiples of 8), 2 int8 with a
-// scale a row after every row's codes (KV8, offsets 0), 3 int4 with a scale a group of 32 (KV4, offsets 0). Limits: hd <= 128 and a multiple of 16, d_rel <= 64,
-// G <= 4.
+// scale a row after every row's codes (KV8, offsets 0), 3 int4 with a scale a group of 32 (KV4, offsets 0).
+// Limits: hd <= 128 and a multiple of 16 (KV4: of 32), d_rel <= 16, G <= 4, RM <= 8 (RM, a specialization
+// constant, sizes the arrays: one pipeline a row count).
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const int G = 3;
 layout(constant_id = 1) const int KVF = 1;
+layout(constant_id = 2) const int RM = 1;   // the rows a workgroup: 1 (mode 0), or the step's S (mode 1)
 
 layout(std430, binding = 0) readonly buffer QB { float q[]; };
 layout(std430, binding = 1) readonly buffer KB4 { vec4 k4[]; };
@@ -30,7 +38,7 @@ layout(std430, binding = 5) readonly buffer RB { float r[]; };
 layout(std430, binding = 6) readonly buffer PB { float relp[]; };
 layout(std430, binding = 7) readonly buffer TB { float tau[]; };
 
-layout(push_constant) uniform P {   // chain_relattn.comp's, with its s0, mode (unused) and nc
+layout(push_constant) uniform P {   // chain_relattn.comp's, with its s0, mode (0 a row, 1 every row a workgroup) and nc
     int S, H, KVH, hd, pos_base, cap, window, ext, d_rel;
     int q_off, q_row, o_off, o_row;
     int k_off, v_off, ks_off, vs_off, kv_row;
@@ -42,48 +50,63 @@ layout(push_constant) uniform P {   // chain_relattn.comp's, with its s0, mode (
 } p;
 
 const float NEG = -3.0e38;
-shared float qs[4 * 128];
-shared float rs[4 * 64];
-shared float red[4 * 128];
-shared float pe[4 * 128];
-shared int prow[128];          // the chunk's rows in the ring, -1 - (step row) for the step's own
+const int NONE = -1000000;   // no position: below every step row's -1 - k
+const int PM = RM * G;             // the (row, head) pairs of a workgroup
+shared float qs[PM * 128];         // the pairs' queries; then the V halves' second sums
+shared float rs[PM * 16];          // the pairs' bias weights
+shared float pe[PM * 128];         // the pairs' exps over the chunk's positions
+shared float sred[4 * PM];         // the subgroups' maxima and sums
+shared int prow[128];              // the chunk's rows in the ring, -1 - (step row) for the step's own, NONE past the rows
 
-float dot8(int g, int d, vec4 a, vec4 b) {
-    const int o = g * 128 + d;
+float dot8(int pr, int d, vec4 a, vec4 b) {
+    const int o = pr * 128 + d;
     return qs[o] * a.x + qs[o + 1] * a.y + qs[o + 2] * a.z + qs[o + 3] * a.w +
            qs[o + 4] * b.x + qs[o + 5] * b.y + qs[o + 6] * b.z + qs[o + 7] * b.w;
 }
 vec4 h4(uint x, uint y) { return vec4(unpackHalf2x16(x), unpackHalf2x16(y)); }
-vec4 n4(uint w, int sh) {   // four int4 codes from bit sh, each stored + 8
-    return vec4(float(int((w >> sh) & 15u) - 8), float(int((w >> (sh + 4)) & 15u) - 8),
-                float(int((w >> (sh + 8)) & 15u) - 8), float(int((w >> (sh + 12)) & 15u) - 8));
-}
 vec4 b4(uint w) {
     return vec4(float(bitfieldExtract(int(w), 0, 8)), float(bitfieldExtract(int(w), 8, 8)),
                 float(bitfieldExtract(int(w), 16, 8)), float(bitfieldExtract(int(w), 24, 8)));
 }
+vec4 n4(uint w, int sh) {   // four int4 codes from bit sh, each stored + 8
+    return vec4(float(int((w >> sh) & 15u) - 8), float(int((w >> (sh + 4)) & 15u) - 8),
+                float(int((w >> (sh + 8)) & 15u) - 8), float(int((w >> (sh + 12)) & 15u) - 8));
+}
+// the workgroup's maximum (op 0) or sum (op 1) of v over its 128 threads, every thread gets it
+float wg_red(float v, int pr, int op) {
+    const float sv = op == 0 ? subgroupMax(v) : subgroupAdd(v);
+    if (subgroupElect()) sred[int(gl_SubgroupID) * PM + pr] = sv;
+    barrier();
+    float t = sred[pr];
+    for (int k = 1; k < int(gl_NumSubgroups); k++) t = op == 0 ? max(t, sred[k * PM + pr]) : t + sred[k * PM + pr];
+    barrier();
+    return t;
+}
 
 void main() {
-    const int kvh = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y), c = int(gl_WorkGroupID.z);
-    const int tid = int(gl_LocalInvocationID.x), hd = p.hd;
-    for (int i = tid; i < G * 128; i += 128) {
-        const int g = i / 128, d = i % 128;
-        qs[i] = d < hd ? q[p.q_off + s * p.q_row + (kvh * G + g) * hd + d] : 0.0;
+    const int kvh = int(gl_WorkGroupID.x), c = int(gl_WorkGroupID.z), tid = int(gl_LocalInvocationID.x), hd = p.hd;
+    const int R = RM, sb = p.mode == 1 ? 0 : int(gl_WorkGroupID.y), NP = PM;
+    for (int e = tid; e < NP * 128; e += 128) {   // pair pr = rr * G + g: row sb + rr, head kvh * G + g
+        const int pr = e / 128, d = e % 128, s = sb + pr / G, g = pr % G;
+        qs[e] = d < hd ? q[p.q_off + s * p.q_row + (kvh * G + g) * hd + d] : 0.0;
     }
-    for (int i = tid; i < G * 64; i += 128) {
-        const int g = i / 64, j = i % 64;
-        rs[i] = j < p.d_rel ? r[p.r_off + s * p.r_row + (kvh * G + g) * p.d_rel + j] : 0.0;
+    for (int e = tid; e < NP * 16; e += 128) {
+        const int pr = e / 16, j = e % 16, s = sb + pr / G, g = pr % G;
+        rs[e] = j < p.d_rel ? r[p.r_off + s * p.r_row + (kvh * G + g) * p.d_rel + j] : 0.0;
     }
-    const int qpos = p.pos_base + p.s0 + s;
-    const int t0 = p.window > 0 ? max(0, qpos - p.window + 1) : 0, n = qpos - t0 + 1;
-    const float ts = tau[p.tau_off + s];
+    // the chunk's position of this thread, as the first row counts them (a window: one row a workgroup)
+    const int q0 = p.pos_base + p.s0 + sb;
+    const int t0 = p.window > 0 ? max(0, q0 - p.window + 1) : 0;
+    const int i = 128 * c + tid, t = t0 + i;
     barrier();
 
-    // the scores: this thread's position
-    const int i = 128 * c + tid, t = t0 + i;
-    float sc[4] = {NEG, NEG, NEG, NEG};
-    if (i < n) {
-        float a[4] = {0.0, 0.0, 0.0, 0.0};
+    // the scores: this thread's position against every pair whose row holds it
+    float sc[PM];
+    for (int k = 0; k < PM; k++) sc[k] = NEG;
+    const int qlast = q0 + R - 1;
+    if (t <= qlast) {
+        float a[PM];
+        for (int k = 0; k < NP; k++) a[k] = 0.0;
         if (t < p.pos_base) {
             const int row = kvh * p.cap + t % p.cap;
             prow[tid] = row;
@@ -92,112 +115,106 @@ void main() {
                 for (int j = 0; j < hd / 8; j++) {
                     const uvec4 w = ku4[b + j];
                     const vec4 x0 = h4(w.x, w.y), x1 = h4(w.z, w.w);
-                    for (int g = 0; g < G; g++) a[g] += dot8(g, 8 * j, x0, x1);
+                    for (int k = 0; k < NP; k++) a[k] += dot8(k, 8 * j, x0, x1);
                 }
             } else if (KVF == 2) {
                 const int b = (row * hd) >> 4;
                 for (int j = 0; j < hd / 16; j++) {
                     const uvec4 w = ku4[b + j];
-                    for (int g = 0; g < G; g++) a[g] += dot8(g, 16 * j, b4(w.x), b4(w.y)) + dot8(g, 16 * j + 8, b4(w.z), b4(w.w));
+                    const vec4 x0 = b4(w.x), x1 = b4(w.y), x2 = b4(w.z), x3 = b4(w.w);
+                    for (int k = 0; k < NP; k++) a[k] += dot8(k, 16 * j, x0, x1) + dot8(k, 16 * j + 8, x2, x3);
                 }
                 const float ksc = uintBitsToFloat(kw[((p.KVH * p.cap * hd) >> 2) + row]);
-                for (int g = 0; g < G; g++) a[g] *= ksc;
+                for (int k = 0; k < NP; k++) a[k] *= ksc;
             } else if (KVF == 3) {
-                const int b = (row * hd) >> 5, sb = (p.KVH * p.cap * hd) >> 3;
+                const int b = (row * hd) >> 5, sbs = (p.KVH * p.cap * hd) >> 3;
                 for (int j = 0; j < hd / 32; j++) {
                     const uvec4 w = ku4[b + j];
-                    const float gs = uintBitsToFloat(kw[sb + b + j]);
-                    for (int g = 0; g < G; g++)
-                        a[g] += gs * (dot8(g, 32 * j, n4(w.x, 0), n4(w.x, 16)) + dot8(g, 32 * j + 8, n4(w.y, 0), n4(w.y, 16)) +
-                                      dot8(g, 32 * j + 16, n4(w.z, 0), n4(w.z, 16)) + dot8(g, 32 * j + 24, n4(w.w, 0), n4(w.w, 16)));
+                    const float gs = uintBitsToFloat(kw[sbs + b + j]);
+                    const vec4 x0 = n4(w.x, 0), x1 = n4(w.x, 16), x2 = n4(w.y, 0), x3 = n4(w.y, 16),
+                               x4 = n4(w.z, 0), x5 = n4(w.z, 16), x6 = n4(w.w, 0), x7 = n4(w.w, 16);
+                    for (int k = 0; k < NP; k++)
+                        a[k] += gs * (dot8(k, 32 * j, x0, x1) + dot8(k, 32 * j + 8, x2, x3) +
+                                      dot8(k, 32 * j + 16, x4, x5) + dot8(k, 32 * j + 24, x6, x7));
                 }
             } else {
                 const int b = (p.k_off + row * hd) >> 2;
                 for (int j = 0; j < hd / 8; j++) {
                     const vec4 x0 = k4[b + 2 * j], x1 = k4[b + 2 * j + 1];
-                    for (int g = 0; g < G; g++) a[g] += dot8(g, 8 * j, x0, x1);
+                    for (int k = 0; k < NP; k++) a[k] += dot8(k, 8 * j, x0, x1);
                 }
             }
         } else {
             const int kb = p.ks_off + (t - p.pos_base) * p.kv_row + kvh * hd;
             prow[tid] = -1 - (t - p.pos_base);
             for (int d = 0; d < hd; d++) {
-                const float k = kvs[kb + d];
-                for (int g = 0; g < G; g++) a[g] += qs[g * 128 + d] * k;
+                const float kv = kvs[kb + d];
+                for (int k = 0; k < NP; k++) a[k] += qs[k * 128 + d] * kv;
             }
         }
-        const int dist = qpos - t;
-        for (int g = 0; g < G; g++) {
+        for (int k = 0; k < NP; k++) {
+            const int qp = q0 + k / G, dist = qp - t;
+            if (dist < 0) continue;   // a later row's position: not this pair's
             float bias = 0.0;
             if (dist < p.ext)
-                for (int j = 0; j < p.d_rel; j++) bias += rs[g * 64 + j] * relp[p.relp_off + j * p.ext + dist];
-            sc[g] = ts * (a[g] * p.scale + bias);
+                for (int j = 0; j < p.d_rel; j++) bias += rs[k * 16 + j] * relp[p.relp_off + j * p.ext + dist];
+            sc[k] = tau[p.tau_off + sb + k / G] * (a[k] * p.scale + bias);
         }
-    } else prow[tid] = 0;
+    } else prow[tid] = NONE;
 
-    // each head's maximum, then its exps and their sum
-    for (int g = 0; g < G; g++) red[g * 128 + tid] = sc[g];
-    barrier();
-    for (int off = 64; off > 0; off >>= 1) {
-        if (tid < off) for (int g = 0; g < G; g++) red[g * 128 + tid] = max(red[g * 128 + tid], red[g * 128 + tid + off]);
-        barrier();
+    // each pair's maximum, then its exps and their sum
+    float m[PM], l[PM];
+    for (int k = 0; k < NP; k++) m[k] = wg_red(sc[k], k, 0);
+    for (int k = 0; k < NP; k++) {
+        const float e = sc[k] > NEG ? exp(sc[k] - m[k]) : 0.0;
+        pe[k * 128 + tid] = e;
+        l[k] = wg_red(e, k, 1);
     }
-    float m[4];
-    for (int g = 0; g < G; g++) m[g] = red[g * 128];
-    barrier();
-    for (int g = 0; g < G; g++) {
-        const float e = i < n ? exp(sc[g] - m[g]) : 0.0;
-        pe[g * 128 + tid] = e;
-        red[g * 128 + tid] = e;
-    }
-    barrier();
-    for (int off = 64; off > 0; off >>= 1) {
-        if (tid < off) for (int g = 0; g < G; g++) red[g * 128 + tid] += red[g * 128 + tid + off];
-        barrier();
-    }
-    float l[4];
-    for (int g = 0; g < G; g++) l[g] = red[g * 128];
     barrier();
 
-    // the weighted V: dims 2dp, 2dp+1 of every head over half the chunk
-    const int dp = tid & 63, hf = tid >> 6, d = 2 * dp, cnt = min(128, n - 128 * c);
-    float acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    // the weighted V: dims 2dp, 2dp+1 of every pair over half the chunk
+    const int dp = tid & 63, hf = tid >> 6, d = 2 * dp;
+    float acc[2 * PM];
+    for (int k = 0; k < 2 * NP; k++) acc[k] = 0.0;
     if (d < hd) {
-        const int vsb = (p.KVH * p.cap * hd) >> 2;
-        for (int j = hf * 64; j < min(cnt, hf * 64 + 64); j++) {
+        const int vsb8 = (p.KVH * p.cap * hd) >> 2, vsb4 = (p.KVH * p.cap * hd) >> 3;
+        for (int j = hf * 64; j < hf * 64 + 64; j++) {
             const int row = prow[j];
+            if (row == NONE) continue;
             vec2 v;
             if (row >= 0) {
                 if (KVF == 1) v = unpackHalf2x16(vw[(p.v_off + row * hd + d) >> 1]);
                 else if (KVF == 2) {
                     const uint w = vw[(row * hd + d) >> 2];
                     const int sh = 8 * (d & 3);
-                    v = vec2(float(bitfieldExtract(int(w), sh, 8)), float(bitfieldExtract(int(w), sh + 8, 8))) * uintBitsToFloat(vw[vsb + row]);
+                    v = vec2(float(bitfieldExtract(int(w), sh, 8)), float(bitfieldExtract(int(w), sh + 8, 8))) * uintBitsToFloat(vw[vsb8 + row]);
                 } else if (KVF == 3) {
                     const uint w = vw[(row * hd + d) >> 3];
                     const int sh = 4 * (d & 7);
                     v = vec2(float(int((w >> sh) & 15u) - 8), float(int((w >> (sh + 4)) & 15u) - 8)) *
-                        uintBitsToFloat(vw[((p.KVH * p.cap * hd) >> 3) + ((row * hd + d) >> 5)]);
+                        uintBitsToFloat(vw[vsb4 + ((row * hd + d) >> 5)]);
                 } else v = vec2(vf1[p.v_off + row * hd + d], vf1[p.v_off + row * hd + d + 1]);
             } else {
                 const int vb = p.vs_off + (-1 - row) * p.kv_row + kvh * hd + d;
                 v = vec2(kvs[vb], kvs[vb + 1]);
             }
-            for (int g = 0; g < G; g++) {
-                const float w = pe[g * 128 + j];
-                acc[2 * g] += w * v.x; acc[2 * g + 1] += w * v.y;
+            for (int k = 0; k < NP; k++) {
+                const float w = pe[k * 128 + j];
+                acc[2 * k] += w * v.x; acc[2 * k + 1] += w * v.y;
             }
         }
     }
-    // the halves added through red (G * 128 floats: a head's hd dims of the second half)
-    if (hf == 1 && d < hd) for (int g = 0; g < G; g++) { red[g * 128 + d] = acc[2 * g]; red[g * 128 + d + 1] = acc[2 * g + 1]; }
+    // the halves added through qs (the queries are read)
+    if (hf == 1 && d < hd) for (int k = 0; k < NP; k++) { qs[k * 128 + d] = acc[2 * k]; qs[k * 128 + d + 1] = acc[2 * k + 1]; }
     barrier();
     if (hf == 0 && d < hd) {
-        for (int g = 0; g < G; g++) {
+        for (int k = 0; k < NP; k++) {
+            const int s = sb + k / G, g = k % G, qp = q0 + k / G;
             const int b = (((p.s0 + s) * p.H + kvh * G + g) * p.nc + c) * (hd + 2);
-            o[b + 2 + d] = acc[2 * g] + red[g * 128 + d];
-            o[b + 3 + d] = acc[2 * g + 1] + red[g * 128 + d + 1];
-            if (dp == 0) { o[b] = cnt > 0 ? m[g] : NEG; o[b + 1] = cnt > 0 ? l[g] : 0.0; }
+            const bool any = t0 + 128 * c <= qp;   // the chunk holds one of the row's positions
+            o[b + 2 + d] = acc[2 * k] + qs[k * 128 + d];
+            o[b + 3 + d] = acc[2 * k + 1] + qs[k * 128 + d + 1];
+            if (dp == 0) { o[b] = any ? m[k] : NEG; o[b + 1] = any ? l[k] : 0.0; }
         }
     }
 }

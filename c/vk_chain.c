@@ -3613,7 +3613,7 @@ static int g_relattn_kv4;    /* vkc_relattn_kv4: int4 with a scale a group of 32
 static struct { VkShaderModule mod; VkPipeline pipe[2][4]; int tried, ptried[2][4]; } g_kcoop[2];
 #define KCOOP (g_kcoop[g_kd])
 /* chain_relattn_dec.comp (vkc_relattn's split decode): a pipeline per (G, the ring's form) */
-static struct { VkShaderModule mod; VkPipeline pipe[4][4]; int tried, ptried[4][4]; } g_kdec[2];
+static struct { VkShaderModule mod; VkPipeline pipe[4][4][8]; int tried, ptried[4][4][8]; } g_kdec[2];
 #define KDEC (g_kdec[g_kd])
 #define KRT (g_kt[g_kd])
 #define RELATTN_TILE_SHARED ((4096 + 24 * 16 + 24 * 128 + 4 * 24) * 4)   /* the shader's shared arrays */
@@ -3778,7 +3778,8 @@ static void kx_shutdown(void) {
     if (KRT.q4) vkDestroyPipeline(KC.dev, KRT.q4, NULL);
     if (KRT.q4mod) vkDestroyShaderModule(KC.dev, KRT.q4mod, NULL);
     if (KRT.q8) vkDestroyPipeline(KC.dev, KRT.q8, NULL);
-    for (int g = 0; g < 4; g++) for (int f = 0; f < 4; f++) if (KDEC.pipe[g][f]) vkDestroyPipeline(KC.dev, KDEC.pipe[g][f], NULL);
+    for (int g = 0; g < 4; g++) for (int f = 0; f < 4; f++) for (int r = 0; r < 8; r++)
+        if (KDEC.pipe[g][f][r]) vkDestroyPipeline(KC.dev, KDEC.pipe[g][f][r], NULL);
     for (int k = 0; k < 2; k++) for (int f = 0; f < 4; f++) if (KCOOP.pipe[k][f]) vkDestroyPipeline(KC.dev, KCOOP.pipe[k][f], NULL);
     if (KCOOP.mod) vkDestroyShaderModule(KC.dev, KCOOP.mod, NULL);
     memset(&KCOOP, 0, sizeof KCOOP);
@@ -3877,16 +3878,17 @@ int vkc_relattn_dec(int on) {
     if (on >= 0) g_relattn_dec = on;
     return was;
 }
-static VkPipeline kdec_pipe(int G, int kvf) {
-    if (G < 1 || G > 4 || kvf < 0 || kvf > 3 || !vkc_ready()) return VK_NULL_HANDLE;
-    if (KDEC.pipe[G - 1][kvf] || KDEC.ptried[G - 1][kvf]) return KDEC.pipe[G - 1][kvf];
-    KDEC.ptried[G - 1][kvf] = 1;
+/* rm: the rows a workgroup takes (1, or a windowless layer's step rows, up to 8: the shader's arrays' size) */
+static VkPipeline kdec_pipe(int G, int kvf, int rm) {
+    if (G < 1 || G > 4 || kvf < 0 || kvf > 3 || rm < 1 || rm > 8 || !vkc_ready()) return VK_NULL_HANDLE;
+    if (KDEC.pipe[G - 1][kvf][rm - 1] || KDEC.ptried[G - 1][kvf][rm - 1]) return KDEC.pipe[G - 1][kvf][rm - 1];
+    KDEC.ptried[G - 1][kvf][rm - 1] = 1;
     if (!KDEC.tried) { KDEC.tried = 1; KDEC.mod = load_module(KC.core.spv_path, "chain_relattn_dec.spv"); }
     if (!KDEC.mod) return VK_NULL_HANDLE;
-    int32_t v[2] = {G, kvf};
-    VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
-    VkSpecializationInfo si = {2, me, sizeof v, v};
-    return KDEC.pipe[G - 1][kvf] = make_pipe(KDEC.mod, &si);
+    int32_t v[3] = {G, kvf, rm};
+    VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    VkSpecializationInfo si = {3, me, sizeof v, v};
+    return KDEC.pipe[G - 1][kvf][rm - 1] = make_pipe(KDEC.mod, &si);
 }
 /* COLI_VK_RELATTN_COOP (on; =0 off): a prompt chunk's rows (64 or more) on chain_relattn_coop.comp, the matrix
  * units' f16 tiles (Q, K, V and P rounded to f16: mode 0's to that rounding, not its bits), before the tiles */
@@ -3939,10 +3941,14 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
              * the same partials as mode 1's */
             const int G = p->H / p->KVH, kvf = g_relattn_kv4 ? 3 : g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
             const int al = kvf >= 2 ? !p->k_off && !p->v_off && (kvf == 2 || p->hd % 32 == 0) : kvf == 1 ? p->k_off % 8 == 0 && p->v_off % 8 == 0 : p->k_off % 4 == 0;
-            VkPipeline dp = G <= 4 && p->hd <= 128 && p->hd % 16 == 0 && p->d_rel <= 64 && al && vkc_relattn_dec(-1) ? kdec_pipe(G, kvf) : VK_NULL_HANDLE;
+            /* a layer without a window: every row of the step in one workgroup (a verify step's rows read the ring once) */
+            const int multi = p->window <= 0 && p->S > 1;
+            VkPipeline dp = G <= 4 && p->hd <= 128 && p->hd % 16 == 0 && p->d_rel <= 16 && al && vkc_relattn_dec(-1)
+                          ? kdec_pipe(G, kvf, multi ? p->S : 1) : VK_NULL_HANDLE;
             VkPipeline sp = !dp && G <= 4 && vkc_relattn_tile_dec(-1) ? kt_pipe(G, p->hd > 128 ? 2 : 1, 1) : VK_NULL_HANDLE;
             if (dp) {
-                if (!record(dp, b1, 8, &x, sizeof x, (uint32_t)p->KVH, (uint32_t)p->S, (uint32_t)nc)) return 0;
+                struct { VkcRelAttn a; int s0, mode, nc; } xd = {*p, 0, multi, nc};
+                if (!record(dp, b1, 8, &xd, sizeof xd, (uint32_t)p->KVH, (uint32_t)(multi ? 1 : p->S), (uint32_t)nc)) return 0;
                 KC.st.relattn_dec++;
             } else if (sp) {
                 int rb, jc;

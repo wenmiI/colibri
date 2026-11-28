@@ -963,7 +963,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         {   /* a decode-sized step over more than a tile: the split on chain_relattn_dec.comp, within int8's rounding */
             int nmx = pos_base + S; if (window > 0 && nmx > window) nmx = window;
             const int ncs = (nmx + 127) / 128;
-            if (S <= 8 && ncs >= 2 && H / KVH <= 4 && hd <= 128 && hd % 16 == 0 && dr <= 64) {
+            if (S <= 8 && ncs >= 2 && H / KVH <= 4 && hd <= 128 && hd % 16 == 0 && dr <= 16) {
                 VkcBuf *pt = vkc_buf((size_t)S * H * ncs * (hd + 2) * 4, VKC_DEV);
                 vkc_relattn_part(pt); const int wn = vkc_relattn_dec(1), w8b = vkc_relattn_kv8(1);
                 VkcStats a0; vkc_stats(&a0);
@@ -1019,7 +1019,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         if (S == 1 && pos_base > 0) printf("  relattn KV4 S 1 pos %d hd %d: err %.2e against float32's reference\n", pos_base, hd, e4);
         int nmx = pos_base + S; if (window > 0 && nmx > window) nmx = window;
         const int ncs = (nmx + 127) / 128;
-        if (S <= 8 && ncs >= 2 && H / KVH <= 4 && hd <= 128 && dr <= 64) {
+        if (S <= 8 && ncs >= 2 && H / KVH <= 4 && hd <= 128 && dr <= 16) {
             VkcBuf *pt = vkc_buf((size_t)S * H * ncs * (hd + 2) * 4, VKC_DEV);
             vkc_relattn_part(pt); const int wn = vkc_relattn_dec(1);
             VkcStats a0; vkc_stats(&a0);
@@ -1079,7 +1079,7 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
         vkc_relattn_dec(0);
         vkc_begin(); okd = okd && vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
         double en = relerr(nd, ref, no, 1e-3);
-        const int ran = n1.relattn_dec > n0.relattn_dec, want = H / KVH <= 4 && hd <= 128 && hd % 16 == 0 && dr <= 64 && koff % 4 == 0;
+        const int ran = n1.relattn_dec > n0.relattn_dec, want = H / KVH <= 4 && hd <= 128 && hd % 16 == 0 && dr <= 16 && koff % 4 == 0;
         CHECK(okn && en < 2e-5 && ran == want, "relattn dec S %d pos %d window %d hd %d heads %d/%d, %d tiles: err %.2e (%s)",
               S, pos_base, window, hd, H, KVH, nc, en, ran ? "ran" : "did not run");
         free(nd);
@@ -1120,6 +1120,8 @@ static void test_relattn_tiles(void) {
     /* the split decode on the KV heads: one row and a verify's rows, a window over a wrapped ring, four heads a KV
      * head (two blocks of rows), the largest head */
     test_relattn_h(1, 1500, 0, 1501, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(3, 1500, 0, 1504, 128, 16, 1024, 1, 24, 8);     /* a verify step's rows in one workgroup (no window) */
+    test_relattn_h(8, 700, 0, 712, 128, 16, 512, 0, 24, 8);        /* eight of them, no sink */
     test_relattn_h(4, 2000, 1024, 1024, 128, 16, 1024, 1, 24, 8);
     test_relattn_h(8, 700, 0, 708, 64, 8, 64, 0, 8, 2);
     test_relattn_h(3, 300, 0, 303, 256, 64, 32, 1, 3, 1);
@@ -4711,43 +4713,50 @@ static void test_prewarm_moe(void) {
  * the ring zeros (the time does not follow the values). COLI_BENCH_N: the positions (65536,...,1048576).
  * Per call: the wall time over 16 calls a frame, and the ring's bytes over it. */
 static void bench_relattn_dec(void) {
+    /* COLI_BENCH_S: the step's rows (1,3,8; a verify step's, INK2_MTP); per call the wall time over 16 calls a frame */
     const int H = 24, KVH = 8, hd = 128, dr = 16, ext = 1024, kvd = KVH * hd;
-    const char *ne = getenv("COLI_BENCH_N");
-    long ns[16]; int nn = 0;
+    const char *ne = getenv("COLI_BENCH_N"), *se = getenv("COLI_BENCH_S");
+    long ns[16]; int nn = 0, ss[8], nsr = 0;
     char buf[256]; snprintf(buf, sizeof buf, "%s", ne && *ne ? ne : "65536,131072,262144,524288,1048576");
     for (char *t = strtok(buf, ","); t && nn < 16; t = strtok(NULL, ",")) ns[nn++] = atol(t);
-    float *q = fvec((size_t)H * hd, 1.f), *r = fvec((size_t)H * dr, 0.5f), *relp = fvec((size_t)dr * ext, 0.5f);
-    float tau[1 + 24] = {1.f};
-    for (int h = 0; h < H; h++) tau[1 + h] = 2.f;
-    float *scr = calloc((size_t)2 * kvd + 8, sizeof *scr);
-    VkcBuf *qb = up(q, (size_t)H * hd), *rb = up(r, (size_t)H * dr), *pb = up(relp, (size_t)dr * ext), *tb = up(tau, 1 + H),
-           *sb = up(scr, (size_t)2 * kvd + 8), *ob = vkc_buf((size_t)H * hd * 4, VKC_DEV);
-    printf("relattn decode, one row at the end of N positions (H %d, KVH %d, hd %d): ms a call, the ring's GB/s\n", H, KVH, hd);
+    snprintf(buf, sizeof buf, "%s", se && *se ? se : "1");
+    for (char *t = strtok(buf, ","); t && nsr < 8; t = strtok(NULL, ",")) { int v = atoi(t); if (v >= 1 && v <= 8) ss[nsr++] = v; }
+    float *q = fvec((size_t)8 * H * hd, 1.f), *r = fvec((size_t)8 * H * dr, 0.5f), *relp = fvec((size_t)dr * ext, 0.5f);
+    float tau[8 + 8 * 24];
+    for (int i = 0; i < 8; i++) tau[i] = 1.f;
+    for (int i = 0; i < 8 * H; i++) tau[8 + i] = 2.f;
+    float *scr = calloc((size_t)2 * 8 * kvd + 8, sizeof *scr);
+    VkcBuf *qb = up(q, (size_t)8 * H * hd), *rb = up(r, (size_t)8 * H * dr), *pb = up(relp, (size_t)dr * ext), *tb = up(tau, 8 + 8 * H),
+           *sb = up(scr, (size_t)2 * 8 * kvd + 8), *ob = vkc_buf((size_t)8 * H * hd * 4, VKC_DEV);
+    printf("relattn decode, S rows at the end of N positions (H %d, KVH %d, hd %d): ms a call, the ring's GB/s\n", H, KVH, hd);
     for (int k = 0; k < nn; k++) {
         const long N = ns[k], cap = N;
         const int nc = (int)((N + 127) / 128);
-        VkcBuf *part = vkc_buf((size_t)H * nc * (hd + 2) * 4, VKC_DEV);
+        VkcBuf *part = vkc_buf((size_t)8 * H * nc * (hd + 2) * 4, VKC_DEV);
         for (int mode = 0; mode < 3; mode++) {   /* 0 float16, 1 int8, 2 int4 */
             const size_t rows = (size_t)KVH * cap, bytes = mode == 2 ? rows * (hd / 2 + hd / 8) : mode ? rows * (hd + 4) : rows * hd * 2;
             VkcBuf *kb = vkc_buf(bytes, VKC_DEV), *vb = vkc_buf(bytes, VKC_DEV);
             const char *fm = mode == 2 ? "int4" : mode ? "int8" : "float16";
             if (!kb || !vb || !part) { printf("  N %ld %s: no device memory for the ring\n", N, fm); vkc_free(kb); vkc_free(vb); continue; }
             vkc_begin(); vkc_zero(kb, 0, bytes / 4); vkc_zero(vb, 0, bytes / 4); vkc_submit(1);
-            VkcRelAttn p = {1, H, KVH, hd, (int)(N - 1), (int)cap, 0, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, kvd, kvd,
-                            0, H * dr, 0, 0, 1.f / sqrtf((float)hd), 1, 1};
             vkc_relattn_part(part);
             const int w16 = vkc_relattn_kv16(mode == 0), w8 = vkc_relattn_kv8(mode == 1), w4 = vkc_relattn_kv4(mode == 2);
-            for (int td = 0; td < 3; td++) {   /* mode 1, the tiles' SPLIT, chain_relattn_dec.comp */
-                const int wd = vkc_relattn_tile_dec(td == 1), wn = vkc_relattn_dec(td == 2);
-                vkc_begin(); int ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
-                double t0 = bnow();
-                vkc_begin();
-                for (int i = 0; i < 16 && ok; i++) ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p);
-                vkc_submit(1);
-                double ms = (bnow() - t0) * 1e3 / 16;
-                vkc_relattn_tile_dec(wd); vkc_relattn_dec(wn);
-                printf("  N %8ld %-7s %-13s %8.3f ms  %6.1f GB/s%s\n", N, fm, td == 2 ? "dec (KV head)" : td ? "tiles (KV head)" : "mode 1",
-                       ms, 2.0 * bytes / (ms * 1e6), ok ? "" : "  FAILED");
+            for (int si = 0; si < nsr; si++) {
+                const int S = ss[si];
+                VkcRelAttn p = {S, H, KVH, hd, (int)(N - S), (int)cap, 0, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, S * kvd, kvd,
+                                0, H * dr, 0, 0, 1.f / sqrtf((float)hd), 1, 8};
+                for (int td = 0; td < 3; td++) {   /* mode 1, the tiles' SPLIT, chain_relattn_dec.comp */
+                    const int wd = vkc_relattn_tile_dec(td == 1), wn = vkc_relattn_dec(td == 2);
+                    vkc_begin(); int ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+                    double t0 = bnow();
+                    vkc_begin();
+                    for (int i = 0; i < 16 && ok; i++) ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p);
+                    vkc_submit(1);
+                    double ms = (bnow() - t0) * 1e3 / 16;
+                    vkc_relattn_tile_dec(wd); vkc_relattn_dec(wn);
+                    printf("  N %8ld S %d %-7s %-15s %8.3f ms  %6.1f GB/s%s\n", N, S, fm, td == 2 ? "dec (KV head)" : td ? "tiles (KV head)" : "mode 1",
+                           ms, 2.0 * bytes / (ms * 1e6), ok ? "" : "  FAILED");
+                }
             }
             vkc_relattn_kv16(w16); vkc_relattn_kv8(w8); vkc_relattn_kv4(w4);
             vkc_relattn_part(NULL);

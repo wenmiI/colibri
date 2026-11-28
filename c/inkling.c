@@ -4245,7 +4245,7 @@ static void generate_stream(Model *m, Tok *T, const char *prompt, int n_new,
     int len = base + np;
     char buf[512];
     if (m->mtp && n_new > 0) {   /* INK2_MTP: the drafter's blocks the target keeps (inkling2_mtp.h) */
-        int blk[INK2M_MAXB], nblk = 1, fed = np, s = 0, stop = 0;
+        int blk[INK2M_MAXB], nblk = 1, fed = base + np, s = 0, stop = 0;   /* positions after INK2_DECODE_BENCH's */
         int best = 0; float bv = logit[0];
         for (int i = 1; i < c->unpad_vocab; i++) if (logit[i] > bv) { bv = logit[i]; best = i; }
         free(logit); logit = NULL;
