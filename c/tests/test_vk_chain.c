@@ -4746,6 +4746,9 @@ static void bench_relattn_dec(void) {
                 VkcRelAttn p = {S, H, KVH, hd, (int)(N - S), (int)cap, 0, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, S * kvd, kvd,
                                 0, H * dr, 0, 0, 1.f / sqrtf((float)hd), 1, 8};
                 for (int td = 0; td < 3; td++) {   /* mode 1, the tiles' SPLIT, chain_relattn_dec.comp */
+                    /* mode 1 past 65536 positions: a call takes seconds there, and 16 in one frame outran the
+                     * kernel's job timeout (an RX 9060 XT reset at 262144 with S 8); it is only the old baseline */
+                    if (td == 0 && N > 65536) { printf("  N %8ld S %d %-7s %-15s skipped (past 65536 positions)\n", N, S, fm, "mode 1"); continue; }
                     const int wd = vkc_relattn_tile_dec(td == 1), wn = vkc_relattn_dec(td == 2);
                     vkc_begin(); int ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
                     double t0 = bnow();
