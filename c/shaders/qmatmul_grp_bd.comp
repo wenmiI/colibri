@@ -79,6 +79,10 @@ void main() {
     uvec2 ua = uvec2(etab[eb + 4u], etab[eb + 5u]);
 #endif
     uint S = etab[eb + 8u], xoff = etab[eb + 9u], rowWords = etab[eb + 11u];
+    // [13]: the expert's scale outside its blocks (vk_dmoe.h's [19] for gate and up, [20] for down; a GGUF's
+    // NVFP4 experts' global scale), 0 = none (1)
+    float esc = uintBitsToFloat(etab[eb + 13u]);
+    if (esc == 0.0) esc = 1.0;
     uint s0 = it.y, o0 = it.z * BO, K = uint(p.I), O = uint(p.O);
     g_tab = TRef(uvec2(etab[eb + 14u], etab[eb + 15u]));
     bs_tables_fill(T, int(tid));
@@ -137,7 +141,7 @@ void main() {
         uint s = s0 + tx + 8u * uint(j);
         if (s >= S) continue;
         float g = (ag[j].x + ag[j].y) + (ag[j].z + ag[j].w), u = (au[j].x + au[j].y) + (au[j].z + au[j].w);
-        y[(xoff + s) * O + o] = glu(g, u);
+        y[(xoff + s) * O + o] = glu(g * esc, u * esc);
     }
 #else
     [[unroll]] for (int j = 0; j < 8; j++) {
@@ -145,7 +149,7 @@ void main() {
         if (s >= S) continue;
         uint yr = xoff + s;
         if (p.kgat > 0) yr = uint(amap[yr]);
-        y[yr * O + o] = (ac[j].x + ac[j].y) + (ac[j].z + ac[j].w);
+        y[yr * O + o] = ((ac[j].x + ac[j].y) + (ac[j].z + ac[j].w)) * esc;
     }
 #endif
 }

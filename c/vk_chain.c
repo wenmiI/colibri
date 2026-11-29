@@ -3260,9 +3260,10 @@ int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBu
     return record(mg, bd2, 7, &pc, sizeof pc, gx, gy, 1);
 }
 /* ---- a prompt chunk's routed experts (chain_moe_rows.comp, qmatmul_grp*_bd.comp) ------ */
-/* the ggml types bdstep.glsl decodes */
+/* the ggml types bdstep.glsl decodes (its bs_has); 40 NVFP4 since Inkling-2's decode took it (f31954bfa), which
+ * left a GGUF's NVFP4 experts out of the grouped GEMMs, so a prompt chunk's 20 of 24 layers took the host's step */
 static int bd_type(int t) { return t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 ||
-                                                    t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42; }
+                                                    t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 40 || t == 42; }
 /* the grouped GEMM's pipeline for pass v (1 gate+up, 0 down) and ggml type t: on the matrix
  * units (coop, qmatmul_grp*_bdc.comp, where the device has cooperative matrices at subgroups
  * of 64 or 32, unless COLI_VK_GRP_COOP=0) or in floats (qmatmul_grp*_bd.comp) */
@@ -3413,7 +3414,7 @@ void vkc_moe_rows_free(VkcMoeRows *r) {
 int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r, VkcBuf *y, const VkcMoe *p) {
     KC.kind = PK_MOE;
     int E = p->E;
-    if (p->S < 1 || p->K < 1 || p->K > VKC_ROUTE_KMAX || E < 1 || E > VKC_ROUTE_EMAX || p->act != 0 || p->D % 64 ||
+    if (p->S < 1 || p->K < 1 || p->K > VKC_ROUTE_KMAX || E < 1 || E > VKC_ROUTE_EMAX || p->act < 0 || p->act > 1 || p->D % 64 ||
         p->I % 64 || p->t_off < 0 || p->x_off || !x || !ids || !w || !table || !y || !r || !vkc_moe_rows_ready(p->gfmt, p->dfmt)) return 0;
     size_t pairs = (size_t)p->S * p->K;
     /* the wider item when the experts' rows fill it, both passes on the matrix units */

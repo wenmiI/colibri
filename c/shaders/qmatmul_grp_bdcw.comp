@@ -90,6 +90,10 @@ void main() {
     uvec2 ua = uvec2(etab[eb + 4u], etab[eb + 5u]);
 #endif
     uint S = etab[eb + 8u], xoff = etab[eb + 9u], rowWords = etab[eb + 11u];
+    // [13]: the expert's scale outside its blocks (vk_dmoe.h's [19] for gate and up, [20] for down; a GGUF's
+    // NVFP4 experts' global scale), 0 = none (1)
+    float esc = uintBitsToFloat(etab[eb + 13u]);
+    if (esc == 0.0) esc = 1.0;
     uint s0 = it.y, o0 = it.z * BO, K = uint(p.I), O = uint(p.O);
     g_tab = TRef(uvec2(etab[eb + 14u], etab[eb + 15u]));
     bs_tables_fill(T, int(tid));
@@ -161,7 +165,7 @@ void main() {
         if (r0 >= S || n0 >= O) continue;   // subgroup-uniform
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h = acc[2u * m];
         for (int i = 0; i < h.length(); i++) {
-            float g = acc[2u * m][i], u = acc[2u * m + 1u][i];
+            float g = acc[2u * m][i] * esc, u = acc[2u * m + 1u][i] * esc;
             h[i] = glu(g, u);
         }
         if (r0 + 16u <= S && n0 + 16u <= O) {
@@ -180,6 +184,7 @@ void main() {
     [[unroll]] for (uint j = 0u; j < NC; j++) {
         uint c = sgi + j * nsg, r0 = s0 + (c % 4u) * 16u, n0 = o0 + (c / 4u) * 16u;
         if (r0 >= S || n0 >= O) continue;   // subgroup-uniform
+        if (esc != 1.0) for (int i = 0; i < acc[j].length(); i++) acc[j][i] *= esc;
         if (p.kgat <= 0 && r0 + 16u <= S && n0 + 16u <= O) {
             coopMatStore(acc[j], y, (xoff + r0) * O + n0, O, gl_CooperativeMatrixLayoutRowMajor);
             continue;

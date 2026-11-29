@@ -703,10 +703,20 @@ static int ink2c_dmoe(Ink2Chain *ch, Model *m, int rows) {
         if (any && !ch->escale) return 0;
         ch->dm.escale = ch->escale;
     }
+    /* INK2_CHAIN_PROMPT_MOE (1; 0 off): a prompt chunk's experts in the frame too (big: the GGUF's block formats
+     * through vkc_moe_rows' grouped GEMMs, SiTU-GLU and the NVFP4 layers' scales outside the blocks), instead of a
+     * frame ending at every layer for the host's routing and the tier's batch. The host's step cost a 15310-token
+     * prompt's every layer step a wait for the device and ~20 MB of copies both ways (RX 9060 XT, Q4_K_XL). */
+    static int prompt_moe = -1;
+    if (prompt_moe < 0) { const char *e = getenv("INK2_CHAIN_PROMPT_MOE"); prompt_moe = !(e && *e == '0'); }
+    ch->dm.big = prompt_moe;
     if ((g_topp > 0.f && g_topp < 1.f) || rt_fp || c->n_shared > 0 ||
         !vkc_dmoe_prepare(&ch->dm, 0, c->n_layers, c->n_experts, c->topk, c->hidden, c->moe_inter, rows)) return 0;
-    if (!ch->kvl && !(ch->kvl = vkc_buf((size_t)ch->NS * 2 * VKC_DMOE_ROWS * ch->kvo_max * sizeof(float), VKC_DOWN))) return 0;
-    ch->kvl_rows = VKC_DMOE_ROWS;
+    /* the in-frame steps' K/V rows, a region a state layer, as many rows as the step has */
+    const int kr = rows > VKC_DMOE_ROWS ? rows : VKC_DMOE_ROWS;
+    if (ch->kvl && ch->kvl_rows < kr) { vkc_free(ch->kvl); ch->kvl = NULL; }
+    if (!ch->kvl && !(ch->kvl = vkc_buf((size_t)ch->NS * 2 * kr * ch->kvo_max * sizeof(float), VKC_DOWN))) return 0;
+    if (ch->kvl_rows < kr) ch->kvl_rows = kr;
     return 1;
 }
 static int ink2c_dmoe_on(Ink2Chain *ch, Model *m, int i) {

@@ -538,7 +538,7 @@ int vkc_moe_ready(void);
  * pairs counted and planned by expert there, gate+up and down as the block formats'
  * grouped GEMMs (qmatmul_grp_gate_up_bd.comp, qmatmul_grp_bd.comp) over the tiles of each
  * expert's rows, dispatched with the counts the device wrote, then each row's sum over its
- * experts in rank order. p as vkc_moe's with x_off 0, act 0, E, gfmt and dfmt (the layer's
+ * experts in rank order. p as vkc_moe's with x_off 0, act 0 or 1, E, gfmt and dfmt (the layer's
  * experts' block formats), D and I multiples of 64; y as vkc_moe's. The tables and the
  * rows' hidden and down outputs live in *r between calls (vkc_moe_rows_free). 0 when the
  * device lacks the pipelines (vkc_moe_rows_ready) or a parameter is out of range. */
