@@ -626,6 +626,26 @@ static int ink2mc_begin(Model *m, int pb, int n) {
     return 1;
 }
 
+/* a ring row's regions between the target's mirror (off, in the float32 layout's floats) and the save's slot (s, hd
+ * words a row) in vkc_copy_regions' words: float32 the row; float16 its halves, two a word, at half the offsets (hd is
+ * even); int8 (COLI_VK_KV8) its codes' words, then its scale after every row's codes; int4 (COLI_VK_KV4) its codes'
+ * words, then its groups' scales. back: the save into the mirror. Returns the regions written into rg (1 or 2). */
+static int ink2mc_row_regions(const Ink2Chain *ch, int KV, int cap, int hd, size_t off, size_t s, int back, VkcRegion *rg) {
+    VkcRegion a, b = {0, 0, 0};
+    int n = 1;
+    if (ch->kvh == 3) {
+        const size_t sb = (size_t)KV * cap * hd / 8;
+        a = (VkcRegion){s, off / 8, (size_t)hd / 8}; b = (VkcRegion){s + (size_t)hd / 8, sb + off / 32, (size_t)hd / 32}; n = 2;
+    } else if (ch->kvh == 2) {
+        const size_t sb = (size_t)KV * cap * hd / 4;
+        a = (VkcRegion){s, off / 4, (size_t)hd / 4}; b = (VkcRegion){s + (size_t)hd / 4, sb + off / hd, 1}; n = 2;
+    } else if (ch->kvh) a = (VkcRegion){s / 2, off / 2, (size_t)hd / 2};
+    else a = (VkcRegion){s, off, (size_t)hd};
+    if (back) { size_t t = a.dst; a.dst = a.src; a.src = t; t = b.dst; b.dst = b.src; b.src = t; }
+    rg[0] = a;
+    if (n == 2) rg[1] = b;
+    return n;
+}
 /* in a verify's frame, before its layers: the rows of the target's sliding layers (rings) its n
  * rows at pb will overwrite, on the device and on the host */
 static int ink2mc_save(Model *m, int pb, int n) {
@@ -637,17 +657,16 @@ static int ink2mc_save(Model *m, int pb, int n) {
     for (int v = 0; v < ch->NS && ok; v++) {
         const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
         if (cap >= m->max_t) continue;
-        if (n * KV > VKC_DMOE_ROWS * 64) return 0;
-        int nr = 0;
-        for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, nr++) {
-            const size_t off = ((size_t)h * cap + (size_t)(pb + r) % cap) * hd, s = o + (size_t)nr * hd;
-            /* float16 mirrors (ch->kvh): the row's halves as words, two a word, at half the offsets (hd is even) */
-            rg[nr] = ch->kvh ? (VkcRegion){s / 2, off / 2, (size_t)hd / 2} : (VkcRegion){s, off, (size_t)hd};
+        if (n * KV * 2 > VKC_DMOE_ROWS * 64) return 0;
+        int nr = 0, k = 0;
+        for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, k++) {
+            const size_t off = ((size_t)h * cap + (size_t)(pb + r) % cap) * hd, s = o + (size_t)k * hd;
+            nr += ink2mc_row_regions(ch, KV, cap, hd, off, s, 0, rg + nr);
             memcpy(mc->hsv + s, m->K[v] + off, hd * sizeof(float));
             memcpy(mc->hsv + mc->sv_n + s, m->V[v] + off, hd * sizeof(float));
         }
         ok = vkc_copy_regions(mc->ksv, ch->kc[v], rg, nr) && vkc_copy_regions(mc->vsv, ch->vc[v], rg, nr);
-        o += (size_t)nr * hd;
+        o += (size_t)k * hd;
     }
     return ok;
 }
@@ -665,7 +684,7 @@ static int ink2mc_rollback(Model *m, int t, int n, int a) {
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, k++) {
             if (r <= a) continue;
             const size_t off = ((size_t)h * cap + (size_t)(t + r) % cap) * hd, s = o + (size_t)k * hd;
-            rg[nr++] = ch->kvh ? (VkcRegion){off / 2, s / 2, (size_t)hd / 2} : (VkcRegion){off, s, (size_t)hd};   /* as saved */
+            nr += ink2mc_row_regions(ch, KV, cap, hd, off, s, 1, rg + nr);   /* as saved */
             memcpy(m->K[v] + off, mc->hsv + s, hd * sizeof(float));
             memcpy(m->V[v] + off, mc->hsv + mc->sv_n + s, hd * sizeof(float));
         }
