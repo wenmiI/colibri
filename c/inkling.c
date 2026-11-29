@@ -2759,7 +2759,9 @@ static int ink_vk_in_ram(void *ctx, int layer, int e) {
 }
 /* The tier's host pool took `bytes` of the RAM the expert cache was sized from (vk_tier.h,
  * ram_given): fewer slots a layer, top-k at least (COLI_VK_TIER_HOST_GB sizes the pool
- * instead, and the cache keeps its size). */
+ * instead, and the cache keeps its size). The slots past the new cap that were filled already
+ * (the history's pins, the experts a prompt read) leave the cache, the last first, and their
+ * pages go back to the kernel; a pin the cut cannot reach keeps its slot and the cap above it. */
 static size_t g_ink_vk_slot_bytes;
 static void ink_vk_ram_given(void *ctx, size_t bytes) {
     Model *m = ctx;
@@ -2774,7 +2776,6 @@ static void ink_vk_ram_given(void *ctx, size_t bytes) {
         if (!lc->slots) continue;
         int cap = lc->cap - cut;
         if (cap < c->topk) cap = c->topk;
-        if (cap < lc->n) cap = lc->n;   /* slots filled already stay */
         if (cap > lc->cap) cap = lc->cap;
         was = lc->cap; now = cap; lc->cap = cap;
     }
@@ -2798,6 +2799,34 @@ static void ink_vk_ram_given(void *ctx, size_t bytes) {
                 XT_TAG, keep, m->npin, now, c->topk, unpinned);
         m->npin = keep;
     }
+    int dropped = 0;
+    double freed = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        LCache *lc = &m->cache[i];
+        if (!lc->slots) continue;
+        const int was_n = lc->n;
+        while (lc->n > lc->cap && !lc->slots[lc->n - 1].pinned) {
+            Slot *s = &lc->slots[lc->n - 1];
+            if (s->eid >= 0 && lc->slot_by_expert) lc->slot_by_expert[s->eid] = -1;
+            ink_vk_drop_rows(s);
+            s->eid = -1; s->filled = 0; s->used = 0; s->pinned = 0;
+            lc->n--; dropped++;
+        }
+        if (lc->cap < lc->n) lc->cap = lc->n;   /* a pin past the cut */
+#if defined(__linux__)
+        if (m->xq && lc->n < was_n) {   /* the dropped slots' weights and scales: their whole pages back */
+            const size_t pg = (size_t)sysconf(_SC_PAGESIZE), w = (size_t)(m->rb13 * 2 * c->moe_inter + m->rb2 * c->hidden),
+                         sc = (size_t)(m->ns13 + m->ns2) * sizeof(float);
+            uintptr_t a0 = ((uintptr_t)lc->slots[lc->n].p13 + pg - 1) / pg * pg, a1 = ((uintptr_t)lc->slots[was_n - 1].p13 + w) / pg * pg;
+            if (a1 > a0 && !madvise((void *)a0, a1 - a0, MADV_DONTNEED)) freed += (double)(a1 - a0);
+            a0 = ((uintptr_t)lc->slots[lc->n].s13 + pg - 1) / pg * pg; a1 = ((uintptr_t)lc->slots[was_n - 1].s13 + sc) / pg * pg;
+            if (a1 > a0 && !madvise((void *)a0, a1 - a0, MADV_DONTNEED)) freed += (double)(a1 - a0);
+        }
+#endif
+    }
+    if (dropped)
+        fprintf(stderr, "%s inkling: %d experts the cache held past its new cap left it (%.1f GiB back to the kernel)\n",
+                XT_TAG, dropped, freed / 1073741824.0);
 }
 #ifdef COLI_VULKAN
 /* Bytes the dense matrices marked for the device will take there (the budget leaves

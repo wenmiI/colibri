@@ -1046,33 +1046,52 @@ static inline double compat_mem_available_gb(void){
 }
 
 /* The RAM the kernel holds and gives back only under pressure, which MemAvailable does not count: after a
- * GPU run, an exited engine's driver pages and file-read buffers. On a 32 GB Linux machine with an RX 9060 XT,
- * after two runs of Inkling-2 with the tier's host pool, MemAvailable read 15.1 GB, and touching the free memory
- * once made it 22.8. compat_mem_reclaim does that before an engine sizes anything from free RAM (the tier's host
- * pool, the expert cache): it maps the free memory less 1 GiB, writes a byte a page and unmaps it, so the
- * kernel's free pages come near its own reserve and its caches give their pages back. Linux only; not under a
- * container's memory limit (touching to the host's free memory there would meet the container's OOM killer);
- * skipped where MemFree is under 4 GiB; COLI_MEM_RECLAIM=0 off. Returns the GB MemAvailable rose by. */
+ * GPU run, an exited engine's driver pages. On a 32 GB Linux machine with an RX 9060 XT, after two runs of
+ * Inkling-2 with the tier's host pool, MemAvailable read 15.1 GB, and touching the free memory once made it
+ * 22.8; one pass after one run gave back 3.5 GB, 0.3 of it other processes' pages into zram swap, the rest in
+ * no counter of /proc/meminfo. compat_mem_reclaim does that before an engine sizes anything from free RAM (the
+ * tier's host pool, the expert cache): it maps what MemAvailable counts less 1 GiB (MemFree would stop short
+ * where the page cache is large, and leave the driver's pages held), writes it and unmaps it, so the kernel's
+ * free pages come near its reserve and its caches give their pages back. Once a process: a second pass, a few
+ * seconds on, found under 0.25 GB and dipped MemAvailable to 1.3 GB again. The pages are written in a child
+ * process, so that the engine's peak resident set (ru_maxrss, the "RSS" its stats print) is its own; without
+ * fork, here. Linux only; not under a container's memory limit (the touch would meet the container's OOM
+ * killer); skipped where MemAvailable is under 4 GiB; COLI_MEM_RECLAIM=0 off. Returns the GB MemAvailable rose by. */
+#if defined(__linux__)
+#include <sys/wait.h>
+static inline void compat_mem_touch(size_t n){
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if(p == MAP_FAILED) return;
+#ifdef MADV_NOHUGEPAGE
+    madvise(p, n, MADV_NOHUGEPAGE);   /* 4 KiB pages: no compaction for huge ones while the kernel is short */
+#endif
+#ifdef MADV_POPULATE_WRITE
+    if(madvise(p, n, MADV_POPULATE_WRITE) != 0)   /* Linux 5.14 and on; ENOMEM where the kernel ran out first */
+#endif
+    {
+        const long pg = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
+        for(size_t o = 0; o < n; o += (size_t)pg) ((volatile char *)p)[o] = 1;
+    }
+    munmap(p, n);
+}
+#endif
 static inline double compat_mem_reclaim(void){
 #if defined(__linux__)
+    static int done;
+    if(done) return 0;
+    done = 1;
     const char *e = getenv("COLI_MEM_RECLAIM");
     if(e && *e == '0') return 0;
     uint64_t lim, room;
     if(compat_cgroup_room("/sys/fs/cgroup", "/proc/self/cgroup", &lim, &room)) return 0;
-    double memfree = 0, kb;
-    FILE *f = fopen("/proc/meminfo", "r");
-    if(!f) return 0;
-    char ln[256];
-    while(fgets(ln, sizeof ln, f)) if(sscanf(ln, "MemFree: %lf", &kb) == 1){ memfree = kb * 1024.0; break; }
-    fclose(f);
-    if(memfree < 4.0 * 1073741824.0) return 0;
     const double before = compat_mem_available_gb();
-    const size_t n = (size_t)(memfree - 1073741824.0);
-    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if(p == MAP_FAILED) return 0;
-    const long pg = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
-    for(size_t o = 0; o < n; o += (size_t)pg) ((volatile char *)p)[o] = 1;
-    munmap(p, n);
+    if(before * 1e9 < 4.0 * 1073741824.0) return 0;
+    const size_t n = (size_t)(before * 1e9 - 1073741824.0);
+    fflush(NULL);   /* the child must not write the parent's buffered output again */
+    const pid_t pid = fork();
+    if(pid == 0){ compat_mem_touch(n); _exit(0); }
+    if(pid > 0){ while(waitpid(pid, NULL, 0) < 0 && errno == EINTR){} }
+    else compat_mem_touch(n);
     return compat_mem_available_gb() - before;
 #else
     return 0;

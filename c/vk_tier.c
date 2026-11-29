@@ -3098,6 +3098,12 @@ static void host_init(long long all) {
                 T.engine, fit, left);
         return;
     }
+    /* host_whole (Inkling-2): a pool that holds every expert the device leaves leaves the engine's RAM cache nothing
+     * a step needs past its least, so the cache comes down to ram_floor (ram_given with all of ram_reserve) and its
+     * pages go back: the cache fills as a prompt streams its experts, and the two would ask the same RAM twice
+     * (Inkling-2-Mini UD-Q4_K_XL at 262144 tokens: 19.3 GB resident, the cache at 76 slots a layer, half of them
+     * the history's pins). COLI_VK_TIER_HOST_GB sizes the pool instead, and the cache keeps its size. */
+    if (fit >= left && T.c.host_whole && T.c.ram_given && !(g && *g)) given = 2;
     if (fit < left && !(g && *g)) {
         /* the caches' least out of the RAM's share (want + cut): what the heap cut off is RAM
          * beside the pool already */
@@ -3130,7 +3136,7 @@ static void host_init(long long all) {
     coli_vk_tier_pool_limit_dev(2, lim);
     T.dmax[2] = (int)fit; T.max_resident += (int)fit; T.h_budget = lim;
     T.promote_rate = T.full ? rate : 0;
-    if (given) T.c.ram_given(T.c.ram_ctx, lim);
+    if (given) T.c.ram_given(T.c.ram_ctx, given == 2 ? T.c.ram_reserve : lim);
     char hb[32];
     if (T.full)
         fprintf(stderr, VKT_TAG " tier %s: host pool on, %lld experts in %s of system RAM the device reads over PCIe (every expert "
