@@ -466,6 +466,7 @@ int  vkc_relattn_tile_dec(int on);
 /* the split decode on chain_relattn_dec.comp (COLI_VK_RELATTN_DEC, on), before the tiles' SPLIT and mode 1; returns
  * the setting before, on -1 only reads it */
 int  vkc_relattn_dec(int on);
+int  vkc_relattn_dec4(int on);   /* COLI_VK_RELATTN_DEC4: an int4 ring's one-row decode on the integer dot product */
 /* a prompt chunk's rows (64 or more) on chain_relattn_coop.comp, the matrix units (COLI_VK_RELATTN_COOP, on): f16 tiles,
  * mode 0's to f16 rounding; returns the setting before, on -1 only reads it */
 int  vkc_relattn_coop(int on);
@@ -972,6 +973,7 @@ typedef struct {
     unsigned long long moe_pipes;      /* chain_moe.comp's pipelines made (a driver's compile each: 20 minutes on a Radeon RX 580) */
     unsigned long long relattn_tile;   /* Inkling attention dispatches on chain_relattn_tile.comp */
     unsigned long long relattn_dec;    /* Inkling decode splits on chain_relattn_dec.comp */
+    unsigned long long relattn_dec4;   /* of them, an int4 ring's one-row steps on chain_relattn_dec4.comp */
     unsigned long long relattn_coop;   /* Inkling prompt slices on chain_relattn_coop.comp */
 } VkcStats;
 void vkc_stats(VkcStats *st);

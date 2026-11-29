@@ -1030,6 +1030,29 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
             CHECK(oks && es4 < 0.25 && a1.relattn_dec > a0.relattn_dec, "relattn KV4 dec S %d pos %d hd %d: err %.2e (%s)",
                   S, pos_base, hd, es4, a1.relattn_dec > a0.relattn_dec ? "ran" : "did not run");
         }
+        /* chain_relattn_dec4.comp (the integer dot product, a one-row step) against chain_relattn_dec.comp on the same
+         * int4 ring: the int8 query's rounding apart, where the device has the integer dot product */
+        if (S == 1 && ncs >= 2 && H / KVH <= 4 && hd <= 128 && dr <= 16) {
+            VkcBuf *pt = vkc_buf((size_t)S * H * ncs * (hd + 2) * 4, VKC_DEV);
+            float *t5 = malloc(no * sizeof *t5);
+            vkc_relattn_part(pt); const int wn = vkc_relattn_dec(1), w5 = vkc_relattn_dec4(0);
+            vkc_begin(); int ok5 = vkc_relattn(qb, k4b, v4b, ob, sb, rb, pb, tb, &p4); vkc_submit(1);
+            memcpy(t5, vkc_ptr(ob), no * sizeof *t5);
+            vkc_relattn_dec4(1);
+            VkcStats c0; vkc_stats(&c0);
+            vkc_begin(); ok5 = ok5 && vkc_relattn(qb, k4b, v4b, ob, sb, rb, pb, tb, &p4); vkc_submit(1);
+            VkcStats c1; vkc_stats(&c1);
+            vkc_relattn_dec4(w5); vkc_relattn_dec(wn); vkc_relattn_part(NULL); vkc_free(pt);
+            const double e5 = relerr((float *)vkc_ptr(ob), t5, no, 1e-3), e5r = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
+            if (c1.relattn_dec4 > c0.relattn_dec4)
+                printf("  relattn KV4 dec4 pos %d hd %d: %.2e from chain_relattn_dec.comp's, %.2e from float32's reference\n",
+                       pos_base, hd, e5, e5r);
+            if (c1.relattn_dec4 > c0.relattn_dec4)
+                CHECK(ok5 && e5 < 1e-2 && e5r < 0.25, "relattn KV4 dec4 S 1 pos %d window %d hd %d heads %d/%d: %.2e from "
+                      "chain_relattn_dec.comp's, %.2e from float32's reference", pos_base, window, hd, H, KVH, e5, e5r);
+            else printf("  relattn KV4 dec4 pos %d hd %d: not run (no integer dot product)\n", pos_base, hd);
+            free(t5);
+        }
         vkc_relattn_kv4(w4);
         VkcBuf *srcb = up(kr + koff, nq), *dq = vkc_buf(b4, VKC_DOWN);
         VkcRegion *rg = malloc(rows * sizeof *rg);
@@ -4745,19 +4768,20 @@ static void bench_relattn_dec(void) {
                 const int S = ss[si];
                 VkcRelAttn p = {S, H, KVH, hd, (int)(N - S), (int)cap, 0, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, S * kvd, kvd,
                                 0, H * dr, 0, 0, 1.f / sqrtf((float)hd), 1, 8};
-                for (int td = 0; td < 3; td++) {   /* mode 1, the tiles' SPLIT, chain_relattn_dec.comp */
+                for (int td = 0; td < 4; td++) {   /* mode 1, the tiles' SPLIT, chain_relattn_dec.comp, chain_relattn_dec4.comp */
+                    if (td == 3 && (mode != 2 || S != 1)) continue;   /* dec4: an int4 ring's one-row step */
                     /* mode 1 past 65536 positions: a call takes seconds there, and 16 in one frame outran the
                      * kernel's job timeout (an RX 9060 XT reset at 262144 with S 8); it is only the old baseline */
                     if (td == 0 && N > 65536) { printf("  N %8ld S %d %-7s %-15s skipped (past 65536 positions)\n", N, S, fm, "mode 1"); continue; }
-                    const int wd = vkc_relattn_tile_dec(td == 1), wn = vkc_relattn_dec(td == 2);
+                    const int wd = vkc_relattn_tile_dec(td == 1), wn = vkc_relattn_dec(td >= 2), w4d = vkc_relattn_dec4(td == 3);
                     vkc_begin(); int ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
                     double t0 = bnow();
                     vkc_begin();
                     for (int i = 0; i < 16 && ok; i++) ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p);
                     vkc_submit(1);
                     double ms = (bnow() - t0) * 1e3 / 16;
-                    vkc_relattn_tile_dec(wd); vkc_relattn_dec(wn);
-                    printf("  N %8ld S %d %-7s %-15s %8.3f ms  %6.1f GB/s%s\n", N, S, fm, td == 2 ? "dec (KV head)" : td ? "tiles (KV head)" : "mode 1",
+                    vkc_relattn_tile_dec(wd); vkc_relattn_dec(wn); vkc_relattn_dec4(w4d);
+                    printf("  N %8ld S %d %-7s %-15s %8.3f ms  %6.1f GB/s%s\n", N, S, fm, td == 3 ? "dec4 (idot)" : td == 2 ? "dec (KV head)" : td ? "tiles (KV head)" : "mode 1",
                            ms, 2.0 * bytes / (ms * 1e6), ok ? "" : "  FAILED");
                 }
             }
