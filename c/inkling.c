@@ -2763,6 +2763,16 @@ static int ink_vk_in_ram(void *ctx, int layer, int e) {
  * (the history's pins, the experts a prompt read) leave the cache, the last first, and their
  * pages go back to the kernel; a pin the cut cannot reach keeps its slot and the cap above it. */
 static size_t g_ink_vk_slot_bytes;
+/* The RAM the cache holds past its least: the slots past top-k a layer, which ram_given with all of ram_reserve drops
+ * and gives back (vk_tier.h, ram_held). Whole pages of the slabs the packed forms keep (m->xq); the other forms keep
+ * their buffers, so nothing comes back from them. */
+static size_t ink_vk_ram_held(const Model *m) {
+    if (!m->xq || !m->cache || !g_ink_vk_slot_bytes) return 0;
+    size_t n = 0;
+    for (int i = 0; i < m->c.n_layers; i++)
+        if (m->cache[i].slots && m->cache[i].n > m->c.topk) n += (size_t)(m->cache[i].n - m->c.topk);
+    return n * g_ink_vk_slot_bytes;
+}
 static void ink_vk_ram_given(void *ctx, size_t bytes) {
     Model *m = ctx;
     const Cfg *c = &m->c;
@@ -3042,6 +3052,7 @@ static void ink_vk_tier_start(Model *m) {
                         .ram_reserve = (size_t)slotb * (size_t)m->cache[0].cap * (size_t)nsp,
                         .ram_floor = (size_t)slotb * (size_t)c->topk * (size_t)nsp, .ram_given = ink_vk_ram_given,
                         .host_whole = c->v2,   /* ink2_host_pool_default */
+                        .ram_held = ink_vk_ram_held(m),
                         .ram_later = ink_kv_later(m) + ink_ps_plan(),
                         .dense_bytes = ink_vk_dense_bytes(m),
                         .in_ram = ink_vk_in_ram, .ram_ctx = m,

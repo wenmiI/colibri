@@ -191,6 +191,9 @@ typedef struct {
      * its caches by the bytes it is given, to no less than ram_floor (what a step needs).
      * Without it the pool leaves ram_reserve to the caches and takes what is left. */
     size_t ram_floor;
+    /* What the engine's RAM caches hold now past their least, that ram_given with all of ram_reserve gives back
+     * (Inkling-2: the history's pins and the slots a prompt filled, pages and all): RAM for a pool that takes it. */
+    size_t ram_held;
     void (*ram_given)(void *ctx, size_t bytes);   /* with ram_ctx */
     /* Optional: the host pool only where it holds every expert the device leaves, else off
      * with the RAM left to the engine's caches (COLI_VK_TIER_HOST=1 or _GB still turns it on);

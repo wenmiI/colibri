@@ -3037,7 +3037,14 @@ static void host_init(long long all) {
             fprintf(stderr, VKT_TAG " tier %s: the kernel gave back %.1f GB of RAM it held unseen before the host pool was sized "
                             "(COLI_MEM_RECLAIM=0 skips it)\n", T.engine, back);
     }
-    double want = g && *g ? atof(g) * GiB : (double)mem_available() - 4.0 * GiB - (double)T.c.ram_later;
+    const double avail = g && *g ? 0 : (double)mem_available();
+    double want = g && *g ? atof(g) * GiB : avail - 4.0 * GiB - (double)T.c.ram_later;
+    /* host_whole: a pool that holds every expert the device leaves takes the cache down to its least (given == 2
+     * below), and what it held past that comes back: RAM the pool has, counted where that cut happens. Without it the
+     * history's pins, filled before the pool was sized and dropped right after, kept it off: Inkling-2-Mini UD-Q4_K_XL
+     * at 1048576 tokens, 1210 of 2583 experts with ~5.7 GiB of pins in the cache. */
+    const double cache_back = T.c.host_whole && T.c.ram_given && !(g && *g) ? (double)T.c.ram_held : 0;
+    want += cache_back;
     /* The driver's heap for the system RAM the device reads (coli_vk_tier_host_heap_room) is
      * not all the RAM: about half of it on Windows, three quarters with NVIDIA's on Linux.
      * Past its room the pool's blocks are refused, and the experts planned there were in
@@ -3094,8 +3101,10 @@ static void host_init(long long all) {
     size_t given = 0;
     if (fit < left && T.c.host_whole && !(e && *e) && !(g && *g)) {
         fprintf(stderr, VKT_TAG " tier %s: host pool off: it would hold %lld of the %lld experts the device leaves, the rest "
-                        "from the RAM it would take from the engine's cache (COLI_VK_TIER_HOST=1 turns it on)\n",
-                T.engine, fit, left);
+                        "from the RAM it would take from the engine's cache (its share %.2f GiB: %.2f available less 4 for the "
+                        "system and %.2f for the state allocated later, and %.2f the cache would give back; "
+                        "COLI_VK_TIER_HOST=1 turns it on)\n",
+                T.engine, fit, left, (want + cut) / GiB, avail / GiB, (double)T.c.ram_later / GiB, cache_back / GiB);
         return;
     }
     /* host_whole (Inkling-2): a pool that holds every expert the device leaves leaves the engine's RAM cache nothing
