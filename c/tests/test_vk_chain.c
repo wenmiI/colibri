@@ -4461,13 +4461,16 @@ static void bench_xb(void) {
  * Qwen3.6's shapes in our int4-g64 (D 2048, I 512, 256 experts, top 8), S rows
  * (COLI_VK_BENCH_ROWS, 467), L layers of experts of their own (COLI_VK_BENCH_L, 4) each
  * its own route, so the weights come from memory; COLI_VK_BENCH_FMTS "fmt gs" sets the format
- * (100 + a ggml type: a GGUF's blocks, random, for the time) */
+ * (100 + a ggml type: a GGUF's blocks, random, for the time); COLI_VK_BENCH_SHAPE "D I E K act" another model's
+ * (Inkling-2-Mini: "2304 1152 128 8 1", SiTU-GLU) */
 static void bench_rows(void) {
-    int D = 2048, I = 512, E = 256, K = 8, S = 467, L = 4, fmt = 4, gs = 64;
+    int D = 2048, I = 512, E = 256, K = 8, S = 467, L = 4, fmt = 4, gs = 64, act = 0;
     const char *re = getenv("COLI_VK_BENCH_ROWS"), *le = getenv("COLI_VK_BENCH_L"), *fe = getenv("COLI_VK_BENCH_FMTS");
+    const char *she = getenv("COLI_VK_BENCH_SHAPE");
     if (re && atoi(re) > 0) S = atoi(re);
     if (le && atoi(le) > 0) L = atoi(le);
     if (fe && *fe) sscanf(fe, "%d %d", &fmt, &gs);
+    if (she && *she) sscanf(she, "%d %d %d %d %d", &D, &I, &E, &K, &act);
     if (!vkc_moe_rows_ready(fmt, fmt) || !coli_vk_xb_init(D, I, COLI_VK_ACT_SWIGLU, 0, 0, 0)) { printf("bench rows: not on this device\n"); return; }
     int blk = fmt >= 100;
     size_t rg = blk ? coli_vk_tensor_row_bytes(fmt, D) : fmt == 1 ? (size_t)D : (size_t)D / 2;
@@ -4501,15 +4504,17 @@ static void bench_rows(void) {
             ok = vkc_begin();
             for (int l = 0; l < L && ok; l++) {
                 VkcRoute rp = {S, E, K, 0, l * S * E, E, 0, 0, l * S * K, K, 0, K, 1, 1, 1, 1.f, 1.f, 0.f, 0};
-                VkcMoe mp = {S, K, D, I, 0, 0.f, 0.f, 0.f, l * E, 0, D, l * S * K, K, 0, K, 0, D, 0, 0, fmt, fmt, E, 0, 0};
+                VkcMoe mp = {S, K, D, I, act, 0.f, act ? 10.f : 0.f, act ? 10.f : 0.f, l * E, 0, D, l * S * K, K, 0, K, 0, D, 0, 0, fmt, fmt, E, 0,
+                             getenv("COLI_VK_BENCH_FLOATS") && *getenv("COLI_VK_BENCH_FLOATS") == '1'};   /* the floats' GEMMs, as with a host pool */
                 ok = vkc_route(lb, NULL, ib, wb, &rp) && vkc_moe_rows(xb, ib, wb, tb, &rr, yb, &mp);
             }
             double t0 = bnow(); ok = vkc_submit(1) && ok; double dt = bnow() - t0;
             if (r && dt < best) best = dt;
         }
         double bytes = (double)E * ((double)2 * (rg * I + (blk ? 0 : I * ng * 4)) + rd * D + (blk ? 0 : D * nd * 4));
-        if (ok) printf("bench rows fmt %d gs %d, S %d K %d E %d D %d I %d: %.0f us a layer (its experts %.0f MB: %.0f GB/s)\n",
-                       fmt, gs, S, K, E, D, I, best * 1e6 / L, bytes / 1e6, bytes * L / best / 1e9);
+        const double flops = (double)S * K * 3.0 * D * I * 2.0;   /* gate, up and down for every (row, expert) pair */
+        if (ok) printf("bench rows fmt %d gs %d, S %d K %d E %d D %d I %d act %d: %.0f us a layer (its experts %.0f MB: %.0f GB/s; %.2f TFLOPS)\n",
+                       fmt, gs, S, K, E, D, I, act, best * 1e6 / L, bytes / 1e6, bytes * L / best / 1e9, flops * L / best / 1e12);
         else printf("bench rows: the frame failed\n");
         vkc_moe_rows_free(&rr);
         vkc_free(lb); vkc_free(xb); vkc_free(tb); vkc_free(ib); vkc_free(wb); vkc_free(yb); free(lg); free(x);

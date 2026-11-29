@@ -106,6 +106,7 @@ typedef struct VkcDmoe_ {
     int big, cap;
     int big_step;                  /* this step's rows are more than VKC_DMOE_ROWS */
     uint8_t *rows_off;             /* per layer, in a big step: its formats have no grouped GEMM (the host's step) */
+    uint8_t *poolh;                /* per layer: the host pool holds more than a third of its experts (vkc_dmoe_read) */
     VkcMoeRows rows;
     unsigned long long big_steps;  /* layer steps of more than VKC_DMOE_ROWS rows */
     /* hybrid steps: the table where the host pool's experts are zero (tabhh, tabhyb on the
@@ -378,6 +379,11 @@ static int vkc_dmoe_read(VkcDmoe *d) {
         int n = vkt_dev_table(d->lo + i, d->tabh + (size_t)i * E * COLI_VK_XB_ENTRY);
         if (n < 0) { d->off = 1; return 0; }
         d->on[i] = n == E;
+        if (vkt_host_pool_on() && (d->poolh || (d->poolh = calloc((size_t)L, 1)))) {
+            uint8_t hm[VKC_ROUTE_EMAX];
+            const int hn = vkt_dev_host(d->lo + i, hm);
+            d->poolh[i] = hn > 0 && 3 * hn > E;
+        }
         for (int e = 0; d->escale && e < E; e++) vkc_dmoe_scale_entry(d, i, e, d->tabh + ((size_t)i * E + e) * COLI_VK_XB_ENTRY);
     }
     if (d->hybrid) {
@@ -815,7 +821,15 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
          * 507-token prompt, 115-116 tok/s against 93-94 on the matrix units; without the pool the
          * two were even (104-114 against 109-120). */
         int stg = d->stg_on && d->frn[i] > 0, have = stg && d->stg_layer == layer;
-        m.floats = vkt_host_pool_on() && !(d->stg_on && d->full[i]);   /* staged: VRAM, the matrix units' GEMMs */
+        /* the floats' GEMMs only for a layer the host pool holds much of: the matrix units' read the pool's experts over
+         * PCIe too, and with a few of them there they were much faster (RX 9060 XT, Inkling-2-Mini Q4_K_XL, 286 of 3072
+         * experts in the pool, a 15310-token prompt: 36.1 s in floats, 22.8 s on the matrix units) */
+        m.floats = vkt_host_pool_on() && !(d->stg_on && d->full[i]) && (!d->poolh || d->poolh[i]);   /* staged: VRAM */
+        {   /* COLI_VK_DMOE_FLOATS: 0 never the floats' GEMMs (the matrix units read the pool's few over PCIe), 1 always */
+            static int fo = -2;
+            if (fo == -2) { const char *e = getenv("COLI_VK_DMOE_FLOATS"); fo = e && *e ? atoi(e) : -1; }
+            if (fo >= 0) m.floats = fo;
+        }
         if (!vkc_route(lg, bias, d->rid, d->rwt, &r)) return 0;
         /* the layer's host pool experts into stg: after the layer before is done reading it,
          * before this one's GEMMs read it (both by address, so the barriers are ours) */
@@ -870,6 +884,7 @@ static void vkc_dmoe_free(VkcDmoe *d) {
     vkc_free(d->tabhyb); vkc_free(d->hxx); vkc_free(d->cy);
     vkc_free(d->stg); vkc_free(d->tabs); vkc_free(d->fr); free(d->koff); free(d->frk);
     vkc_moe_rows_free(&d->rows);
+    free(d->poolh); d->poolh = NULL;
     free(d->on); free(d->tabh); free(d->rows_off); free(d->tabhh); free(d->hx); free(d->hx_n);
     free(d->tabsh); free(d->frh); free(d->fro); free(d->frn); free(d->frmax); free(d->full); free(d->hostm);
     free(d->chg); free(d->wr);
