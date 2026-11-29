@@ -63,6 +63,11 @@ typedef struct Ink2Mtp {
     double acc[INK2M_MAXB], tk[INK2M_MAXB];
     unsigned long long plain, noplain, explore, ksteps[INK2M_MAXB];
     int probe_iv, probing;
+    /* the context's own continuation (ink2m_lookup): a table of 1 << lk_bits from a hash of three tokens to the
+     * latest position of the third, the positions below lk_upto in it; its kept shares and step times (acc's, tk's) */
+    int *lk_tab, lk_bits, lk_upto;
+    double lacc[INK2M_MAXB], lt[INK2M_MAXB];
+    unsigned long long lsteps, ldrafted, lkept, lmiss, lprobe, lexplore, lksteps[INK2M_MAXB];
 } Ink2Mtp;
 
 static int ink2m_wanted(void) { const char *e = getenv("INK2_MTP"); return e && *e == '1'; }
@@ -439,6 +444,7 @@ static float *step_mm(Model *m, const int *ids, int S, int pos0, int *tf_out, co
 typedef struct {
     ColiVkTensor *q, *k, *v, *kc, *vc, *o, *g, *u, *d;
     VkcBuf *K, *V; int rows, ring;    /* [rows][KV][hd]; ring: position p in row p % rows, else in row p */
+    int win;                          /* the context positions a draft sees (a ring's), 0 = all */
     size_t o_in, o_post, o_dn, o_qn, o_kn, o_kcn;
 } Ink2McLayer;
 typedef struct {
@@ -453,11 +459,23 @@ typedef struct {
     ColiVkTensor *lm;                                 /* the drafts' lm_head (ink2mc_lm_q4), NULL: the target's */
     unsigned long long rollbacks;
     double t_layers, t_cpu, t_lm;                     /* a draft's: its layers' frame, the head on the host, lm_head's */
+    int said_ctx;
 } Ink2Mc;
 
-static int ink2mc_layer_rows(const Ink2Mtp *mt, int i, int max_t, int *ring) {
-    *ring = mt->l[i].local && mt->win > 0;
-    if (*ring) return mt->win + 2 * mt->B;
+/* INK2_MTP_CTX: the context positions the drafter's global layer sees (its last ones; 0 = all of them). Its cache is
+ * float32, KV * hd floats a position for K and V: all of a 1048576-position context is 8 GiB, a quarter of it 2.
+ * The drafts only propose, so a window changes how many a verify keeps, never the text. */
+static int ink2mc_ctx_win(void) {
+    static int w = -1;
+    if (w < 0) { const char *e = getenv("INK2_MTP_CTX"); w = e && *e ? atoi(e) : 0; if (w < 0) w = 0; }
+    return w;
+}
+/* a layer's cache rows at the served length, whether a ring and the positions a draft sees (*win, 0 = all) */
+static int ink2mc_layer_rows(const Ink2Mtp *mt, int i, int max_t, int *ring, int *win) {
+    const int cw = ink2mc_ctx_win();
+    *win = mt->l[i].local && mt->win > 0 ? mt->win : !mt->l[i].local && cw > 0 && cw + 2 * mt->B < max_t ? cw : 0;
+    *ring = *win > 0;
+    if (*ring) return *win + 2 * mt->B;
     return (max_t + mt->B + 1023) / 1024 * 1024;   /* the block's rows past the context too */
 }
 /* the rope table of n positions from p0: (cos, sin) pairs, ink2m_rope's angles */
@@ -484,6 +502,34 @@ static int ink2mc_put_rows(VkcBuf *dst, VkcBuf *src, const Ink2McLayer *d, int p
     return vkc_copy_regions(dst, src, rg, nr);
 }
 
+/* INK2_MTP_LAYERS (int8; bf16): the drafter's matrices on the device in int8, a scale a row (fmt 1), from its float
+ * rows. A draft only proposes, so their rounding moves how many drafts a verify keeps, never the text. RX 9060 XT,
+ * the bf16 rows at a block of 8 (groups of 4 sharing the loads): the 9216 x 2304 down projection 2 x 550 us a layer,
+ * 77 GB/s; the drafter's matrices 6.8 ms of a draft. Else, or for a matrix in another form, the file's own. */
+static ColiVkTensor *ink2mc_tensor(Wt w, int I, int O) {
+    static int bf = -1;
+    if (bf < 0) { const char *e = getenv("INK2_MTP_LAYERS"); bf = e && !strcmp(e, "bf16"); }
+    if (bf || w.gq || w.q4 || !(w.h || w.f)) return inkc_tensor(0, w, I, O);
+    int8_t *q = malloc((size_t)O * I); float *sc = malloc((size_t)O * sizeof(float));
+    ColiVkTensor *t = NULL;
+    int ok = q && sc;
+    if (ok) {
+        #pragma omp parallel for schedule(static)
+        for (int r = 0; r < O; r++) {
+            float row[16384], a = 0.f;
+            if (I > 16384) { sc[r] = 0.f; continue; }
+            wt_row_f32(w, (int64_t)r * I, row, I);
+            for (int i = 0; i < I; i++) a = fmaxf(a, fabsf(row[i]));
+            const float s1 = a / 127.f, inv = s1 > 0.f ? 1.f / s1 : 0.f;
+            sc[r] = s1;
+            for (int i = 0; i < I; i++) q[(size_t)r * I + i] = (int8_t)lrintf(row[i] * inv);
+        }
+        ok = I <= 16384 && coli_vk_tensor_ensure(&t, q, sc, 1, I, O, 0);
+    }
+    free(q); free(sc);
+    return ok ? t : inkc_tensor(0, w, I, O);
+}
+
 /* Before a chain forward of `rows` rows opens a frame: the drafter's matrices and buffers (once),
  * the capture's room and the context caches at the served length. 0 = no drafter on the chain. */
 static int ink2mc_prepare(Model *m, int rows) {
@@ -497,11 +543,11 @@ static int ink2mc_prepare(Model *m, int rows) {
         size_t n = 0;
         for (int i = 0; i < mt->L; i++) {
             Ink2MtpLayer *l = &mt->l[i]; Ink2McLayer *d = &mc->l[i];
-            if (!(d->q = inkc_tensor(0, l->q, D, qo)) || !(d->k = inkc_tensor(0, l->k, D, kvo)) ||
-                !(d->v = inkc_tensor(0, l->v, D, kvo)) || !(d->kc = inkc_tensor(0, l->kc, D, kvo)) ||
-                !(d->vc = inkc_tensor(0, l->vc, D, kvo)) || !(d->o = inkc_tensor(0, l->o, qo, D)) ||
-                !(d->g = inkc_tensor(0, l->g, D, I)) || !(d->u = inkc_tensor(0, l->u, D, I)) ||
-                !(d->d = inkc_tensor(0, l->d, I, D))) {
+            if (!(d->q = ink2mc_tensor(l->q, D, qo)) || !(d->k = ink2mc_tensor(l->k, D, kvo)) ||
+                !(d->v = ink2mc_tensor(l->v, D, kvo)) || !(d->kc = ink2mc_tensor(l->kc, D, kvo)) ||
+                !(d->vc = ink2mc_tensor(l->vc, D, kvo)) || !(d->o = ink2mc_tensor(l->o, qo, D)) ||
+                !(d->g = ink2mc_tensor(l->g, D, I)) || !(d->u = ink2mc_tensor(l->u, D, I)) ||
+                !(d->d = ink2mc_tensor(l->d, I, D))) {
                 fprintf(stderr, "[VK] INK2_MTP: a drafter matrix did not reach the device; no drafter\n");
                 free(mc); return 0;
             }
@@ -539,8 +585,9 @@ static int ink2mc_prepare(Model *m, int rows) {
         if (mt->lmq && !coli_vk_tensor_ensure(&mc->lm, mt->lmq, mt->lms, 4, c->hidden, c->unpad_vocab, 64)) mc->lm = NULL;
         free(mt->lmq); free(mt->lms); mt->lmq = NULL; mt->lms = NULL;
         mt->mc = mc;
-        fprintf(stderr, "[VK] INK2_MTP: the drafter on the chain (%d layers, blocks of %d, %d drafts a step, its head %s)\n",
-                mt->L, B, mt->K, mc->lm ? "int4 g64" : "the target's");
+        const char *le = getenv("INK2_MTP_LAYERS");
+        fprintf(stderr, "[VK] INK2_MTP: the drafter on the chain (%d layers in %s, blocks of %d, %d drafts a step, its head %s)\n",
+                mt->L, le && !strcmp(le, "bf16") ? "the file's form" : "int8", B, mt->K, mc->lm ? "int4 g64" : "the target's");
     }
     if (rows < 256) rows = 256;   /* the plain steps' rows between two drafts */
     if (rows > mc->cap_rows) {
@@ -553,15 +600,24 @@ static int ink2mc_prepare(Model *m, int rows) {
     }
     for (int i = 0; i < mt->L; i++) {   /* the context caches at the served length, the positions held kept */
         Ink2McLayer *d = &mc->l[i];
-        int ring, want = ink2mc_layer_rows(mt, i, m->max_t, &ring);
-        if (want <= d->rows) continue;
+        int ring, win, want = ink2mc_layer_rows(mt, i, m->max_t, &ring, &win);
+        if (want <= d->rows && ring == d->ring) continue;
         VkcBuf *K = vkc_buf((size_t)want * kvo * 4, VKC_DEV), *V = vkc_buf((size_t)want * kvo * 4, VKC_DEV);
-        if (!K || !V || (d->K && (!vkc_begin() || !vkc_copy(K, 0, d->K, 0, (size_t)d->rows * kvo) ||
-                                  !vkc_copy(V, 0, d->V, 0, (size_t)d->rows * kvo) || !vkc_submit(1)))) {
-            vkc_free(K); vkc_free(V); return 0;
-        }
+        /* zeros first (a decode bench's positions of zeros are never written), then the positions held: the same rows,
+         * or a whole cache's last `want` positions (before pend0) into the ring that replaces it */
+        int ok = K && V && vkc_begin() && vkc_zero(K, 0, (size_t)want * kvo) && vkc_zero(V, 0, (size_t)want * kvo);
+        if (ok && d->K && ring == d->ring) ok = vkc_copy(K, 0, d->K, 0, (size_t)d->rows * kvo) && vkc_copy(V, 0, d->V, 0, (size_t)d->rows * kvo);
+        else if (ok && d->K)
+            for (int p = mc->pend0 - want > 0 ? mc->pend0 - want : 0; ok && p < mc->pend0 && p < d->rows; p++)
+                ok = vkc_copy(K, (size_t)(p % want) * kvo, d->K, (size_t)p * kvo, kvo) && vkc_copy(V, (size_t)(p % want) * kvo, d->V, (size_t)p * kvo, kvo);
+        if (!ok || !vkc_submit(1)) { vkc_free(K); vkc_free(V); return 0; }
         vkc_free(d->K); vkc_free(d->V);
-        d->K = K; d->V = V; d->rows = want; d->ring = ring;
+        d->K = K; d->V = V; d->rows = want; d->ring = ring; d->win = win;
+        if (!mc->said_ctx && !mt->l[i].local) {
+            mc->said_ctx = 1;
+            fprintf(stderr, "[VK] INK2_MTP: the drafter's global layer sees %s (INK2_MTP_CTX), %.1f MiB of keys and values\n",
+                    win ? "its last positions" : "the whole context", 2.0 * want * kvo * 4 / 1048576.0);
+        }
     }
     return 1;
 }
@@ -724,6 +780,9 @@ static int ink2mc_draft(Model *m, int tok, int t, int K, int *out) {
     }
     VkcEw add = {VKC_EW_ADD, B * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
     VkcEw glu = {VKC_EW_SWIGLU, B * I, I, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    /* the block's B rows in groups of 4 (vkc_gemm_rows 0), each GEMV's weight loads shared by its rows: a GEMV a row
+     * read every bf16 weight B times. RX 9060 XT, the 2304 x 9216 down projection at 8 rows: 550 us a row each */
+    vkc_gemm_rows(0);
     for (int i = 0; i < mt->L && ok; i++) {
         Ink2McLayer *d = &mc->l[i];
         VkcNorm ni = {B, D, 1, 0, D, D, 0, D, D, (int)d->o_in, 0, 0, mt->eps, 1.f};
@@ -734,7 +793,7 @@ static int ink2mc_draft(Model *m, int tok, int t, int K, int *out) {
         VkcAttnW w; memset(&w, 0, sizeof w);
         w.a = (VkcAttn){1, B * H, KV, hd, t + B - 1, d->rows, 0, B * qo, hd, 0, 0, 0, 0, 0, B * qo, 0, 0,
                         (float)(1.0 / sqrt((double)hd)), 0, 0};
-        w.win = mt->l[i].local && mt->win > 0 ? mt->win + B : 0;
+        w.win = d->win > 0 ? d->win + B : 0;
         w.ring = d->ring ? d->rows : 0; w.kv_pm = 1;
         ok = vkc_norm(mc->h, mc->prm, mc->x, &ni) && vkc_matmul(d->q, mc->x, 0, mc->q, 0, B) &&
              vkc_matmul(d->k, mc->x, 0, mc->kb, 0, B) && vkc_matmul(d->v, mc->x, 0, mc->vb, 0, B) &&
@@ -748,6 +807,7 @@ static int ink2mc_draft(Model *m, int tok, int t, int K, int *out) {
              vkc_ew(mc->g, mc->g, mc->u, NULL, NULL, &glu) && vkc_matmul(d->d, mc->g, 0, mc->x, 0, B) &&
              vkc_ew(mc->h, mc->h, mc->x, NULL, NULL, &add);
     }
+    vkc_gemm_rows(-1);
     VkcNorm nf = {B, D, 1, 0, D, D, 0, D, D, (int)mc->o_norm, 0, 0, mt->eps, 1.f};
     ok = ok && vkc_norm(mc->h, mc->prm, mc->x, &nf) && vkc_copy(mc->hdn, 0, mc->x, 0, (size_t)B * D) && vkc_submit(1);
     if (!ok) return 0;
@@ -825,6 +885,57 @@ static int ink2m_pick_k(Ink2Mtp *mt, int kmax) {
 }
 static void ink2m_ema(double *v, double x) { *v = *v > 0.0 ? 0.9 * *v + 0.1 * x : x; }
 
+/* INK2_MTP_LOOKUP (1; 0 off): the drafts from the context itself before the drafter. Where the last three tokens
+ * (the target's choice at t the third) appeared before, the tokens that followed them there: an answer about a
+ * long document, a code edit or a transcript repeats much of what it read, and these drafts cost no device time.
+ * The latest such place, from a table the fed positions (m->kvp) fill as they come; a stale entry (a position
+ * fed again since) is read back and dropped. Up to kmax tokens, no further than the positions before t. */
+static int ink2m_lookup_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("INK2_MTP_LOOKUP"); on = !(e && *e == '0'); }
+    return on;
+}
+static uint32_t ink2m_tri(int a, int b, int c, int bits) {
+    return ((uint32_t)a * 0x9E3779B1u ^ (uint32_t)b * 0x85EBCA77u ^ (uint32_t)c * 0xC2B2AE3Du) * 0x27D4EB2Fu >> (32 - bits);
+}
+static int ink2m_lookup(Model *m, int tok, int t, int kmax, int *out) {
+    Ink2Mtp *mt = m->mtp;
+    const int *fed = m->kvp.fed, len = m->kvp.len < t ? m->kvp.len : t;
+    if (!ink2m_lookup_on() || !fed || kmax < 1 || t < 3 || len < t) return 0;
+    if (!mt->lk_tab) {
+        int bits = 16;
+        while (bits < 24 && (1 << bits) < 2 * m->max_t) bits++;
+        if (!(mt->lk_tab = malloc(sizeof(int) << bits))) return 0;
+        memset(mt->lk_tab, 0xff, sizeof(int) << bits);   /* -1: none */
+        mt->lk_bits = bits; mt->lk_upto = 2;
+        for (int k = 0; k < INK2M_MAXB; k++) mt->lacc[k] = 0.6;   /* tried until measured */
+    }
+    if (mt->lk_upto > len) mt->lk_upto = len < 2 ? 2 : len;   /* positions fed again: indexed again as they come */
+    for (int p = mt->lk_upto; p < len; p++) mt->lk_tab[ink2m_tri(fed[p - 2], fed[p - 1], fed[p], mt->lk_bits)] = p;
+    if (len > mt->lk_upto) mt->lk_upto = len;
+    const int p = mt->lk_tab[ink2m_tri(fed[t - 2], fed[t - 1], tok, mt->lk_bits)];
+    if (p < 2 || p >= t - 1 || fed[p] != tok || fed[p - 1] != fed[t - 1] || fed[p - 2] != fed[t - 2]) { mt->lmiss++; return 0; }
+    int n = 0;
+    while (n < kmax && p + 1 + n < t) { out[n] = fed[p + 1 + n]; n++; }
+    return n;
+}
+/* how many of n lookup drafts to verify (ink2m_pick_k's rule over the lookup's shares and its steps' times, a
+ * draft's device time not in them): 0 for the drafter; one now and then while it would be 0, one more while not */
+static int ink2m_pick_lk(Ink2Mtp *mt, int n) {
+    static int adapt = -1;
+    if (adapt < 0) { const char *e = getenv("INK2_MTP_ADAPT"); adapt = !(e && *e == '0'); }
+    if (!adapt) return n;
+    int best = 0; double bv = mt->tk[0] > 0.0 ? 1.0 / mt->tk[0] : 0.0, e = 1.0, pr = 1.0;
+    for (int k = 1; k <= n; k++) {
+        pr *= mt->lacc[k]; e += pr;
+        const double t = mt->lt[k] > 0.0 ? mt->lt[k] : mt->tk[0] > 0.0 ? mt->tk[0] * (1.0 + 0.25 * k) : 1.0;
+        if (e / t > bv) { bv = e / t; best = k; }
+    }
+    if (best == 0) { if (++mt->lprobe >= 8) { mt->lprobe = 0; best = 1; } }
+    else if (best < n && ++mt->lexplore >= 8) { mt->lexplore = 0; best++; }
+    return best;
+}
+
 /* one plain step: the target's token after `tok` at t */
 static int ink2m_plain(Model *m, int tok, int t, int *out) {
     float *lg = step_mm(m, &tok, 1, t, NULL, NULL, 0);
@@ -846,18 +957,25 @@ static int ink2mc_step(Model *m, int tok, int t, int *out) {
     if (t + K + 1 > m->max_t) K = m->max_t - t - 1;
     if (K < 1 || !ch || !ch->ok || ch->failed || !mt->mc) return ink2m_plain(m, tok, t, out);
     double t0 = now_s();
-    if (!g_ink2m_known) K = ink2m_pick_k(mt, K);
-    mt->ksteps[K]++;
-    if (K == 0) {   /* drafting does not pay here: a plain step, timed */
-        const int r = ink2m_plain(m, tok, t, out);
-        ink2m_ema(&mt->tk[0], now_s() - t0);
-        return r;
-    }
-    int ids[INK2M_MAXB];
+    int ids[INK2M_MAXB], lk = 0;
     ids[0] = tok;
-    if (g_ink2m_known) ink2m_draft(m, tok, t, K, ids + 1);   /* tests: the oracle's drafts */
-    else if (!ink2mc_draft(m, tok, t, K, ids + 1)) return ink2m_plain(m, tok, t, out);
-    mt->t_draft += now_s() - t0;
+    if (!g_ink2m_known) {   /* the context's continuation first; the drafter where it has none, or it does not pay */
+        const int nl = ink2m_lookup(m, tok, t, K, ids + 1);
+        lk = nl ? ink2m_pick_lk(mt, nl) : 0;
+    }
+    if (lk) { K = lk; mt->lksteps[K]++; }
+    else {
+        if (!g_ink2m_known) K = ink2m_pick_k(mt, K);
+        mt->ksteps[K]++;
+        if (K == 0) {   /* drafting does not pay here: a plain step, timed */
+            const int r = ink2m_plain(m, tok, t, out);
+            ink2m_ema(&mt->tk[0], now_s() - t0);
+            return r;
+        }
+        if (g_ink2m_known) ink2m_draft(m, tok, t, K, ids + 1);   /* tests: the oracle's drafts */
+        else if (!ink2mc_draft(m, tok, t, K, ids + 1)) return ink2m_plain(m, tok, t, out);
+        mt->t_draft += now_s() - t0;
+    }
     const int n = K + 1;
     float *x = falloc((int64_t)n * D), *lg = falloc(V), *vl = falloc((int64_t)n * V);
     for (int s = 0; s < n; s++) ink2m_embed(m, ids[s], x + (int64_t)s * D);
@@ -883,8 +1001,13 @@ static int ink2mc_step(Model *m, int tok, int t, int *out) {
     for (int j = 0; j < a; j++) out[j] = ids[1 + j];
     out[a] = tf[a];
     mt->steps++; mt->drafted += (unsigned long long)K; mt->kept += (unsigned long long)a;
-    for (int j = 1; j <= K && j <= a + 1; j++) mt->acc[j] = 0.8 * mt->acc[j] + 0.2 * (j <= a);
-    if (mt->probing) { mt->probing = 0; mt->probe_iv = a ? 4 : mt->probe_iv < 32 ? 2 * mt->probe_iv : 32; }
+    if (lk) {
+        mt->lsteps++; mt->ldrafted += (unsigned long long)K; mt->lkept += (unsigned long long)a;
+        for (int j = 1; j <= K && j <= a + 1; j++) mt->lacc[j] = 0.8 * mt->lacc[j] + 0.2 * (j <= a);
+    } else {
+        for (int j = 1; j <= K && j <= a + 1; j++) mt->acc[j] = 0.8 * mt->acc[j] + 0.2 * (j <= a);
+        if (mt->probing) { mt->probing = 0; mt->probe_iv = a ? 4 : mt->probe_iv < 32 ? 2 * mt->probe_iv : 32; }
+    }
     if (a < K) {
         double t2 = now_s();
         m->kv_len = t + a + 1;
@@ -895,7 +1018,7 @@ static int ink2mc_step(Model *m, int tok, int t, int *out) {
         }
         mt->t_redo += now_s() - t2;
     }
-    ink2m_ema(&mt->tk[K], now_s() - t0);
+    ink2m_ema(lk ? &mt->lt[K] : &mt->tk[K], now_s() - t0);
     return a + 1;
 }
 #endif /* COLI_VULKAN */
@@ -993,6 +1116,11 @@ static void ink2m_report(const Model *m) {
                             "steps with 0/1/2/3/4+ drafts %llu/%llu/%llu/%llu/%llu\n",
                     mc->t_layers, mc->t_cpu, mc->t_lm, mc->rollbacks, mt->ksteps[0], mt->ksteps[1], mt->ksteps[2], mt->ksteps[3],
                     mt->ksteps[4] + mt->ksteps[5] + mt->ksteps[6] + mt->ksteps[7]);
+    if (mt->lsteps || mt->lmiss)
+        fprintf(stderr, "[VK] INK2_MTP: the context's continuation (INK2_MTP_LOOKUP): %llu steps, %llu of %llu drafts kept "
+                        "(%.2f tokens a step), %llu steps with none; steps with 1/2/3+ of them %llu/%llu/%llu\n",
+                mt->lsteps, mt->lkept, mt->ldrafted, mt->lsteps ? 1.0 + (double)mt->lkept / mt->lsteps : 0.0, mt->lmiss,
+                mt->lksteps[1], mt->lksteps[2], mt->lksteps[3] + mt->lksteps[4] + mt->lksteps[5] + mt->lksteps[6] + mt->lksteps[7]);
 #endif
 }
 
