@@ -148,6 +148,7 @@ typedef struct {
     int rows_tried;
     int discrete;                     /* a discrete card: vkc_prewarm's default */
     int gv2_all;                      /* chain_gemv2 for every int8 decode matrix it takes (COLI_VK_CHAIN_GEMV2=1, or not NVIDIA) */
+    int amd;                          /* the device is AMD's (grp_wide_rows' default) */
     VkPipeline pipe[P_NPIPE];
     VkPipeline gemm[VKC_GEMM_MAX]; int gemm_bm[VKC_GEMM_MAX], gemm_bn[VKC_GEMM_MAX], ngemm;
     VkPipeline dnrec[VKC_DNREC_MAX]; int dnrec_kd[VKC_DNREC_MAX], ndnrec;
@@ -588,6 +589,7 @@ int vkc_init(void) {
          * was faster for all but a few long rows (matmul_in) */
         const char *g2 = getenv("COLI_VK_CHAIN_GEMV2");
         KC.gv2_all = (g2 && *g2 == '1') || pp.vendorID != 0x10DE;
+        KC.amd = pp.vendorID == 0x1002;
     }
     KC.align = KC.core.ssbo_align > 16 ? KC.core.ssbo_align : 16;
     VkDescriptorSetLayoutBinding b[VKC_BIND];
@@ -3345,9 +3347,13 @@ static VkPipeline grpw_pipe(int v, int t) {
 }
 /* the experts' rows a chunk's pairs give each on average from which the wider item takes both
  * passes: COLI_VK_GRP_WIDE (0 never) */
+/* the wider item from this many rows an expert on average (COLI_VK_GRP_WIDE; 0 never): 32, but never on AMD's, where
+ * qmatmul_grp*_bdc.comp's item was faster at every chunk (RX 9060 XT, RADV, Inkling-2-Mini's NVFP4 experts, the rows
+ * bench: 512 rows 7.3 ms a layer against 10.5 wide, 1024 11.8 against 15.2, 2048 21.1 against 25.2; its 15310-token
+ * prompt 22.7 -> 21.2 s) */
 static int grp_wide_rows(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("COLI_VK_GRP_WIDE"); v = e && *e ? atoi(e) : 32; if (v < 0) v = 0; }
+    if (v < 0) { const char *e = getenv("COLI_VK_GRP_WIDE"); v = e && *e ? atoi(e) : KC.amd ? 0 : 32; if (v < 0) v = 0; }
     return v;
 }
 /* One dispatch whose group counts the device wrote (args at byte off of a buffer an earlier
