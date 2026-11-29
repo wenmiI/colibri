@@ -1,0 +1,263 @@
+#version 450
+// chain_relattn_coop.comp's prompt attention (vk_chain.c, vkc_relattn; COLI_VK_RELATTN_COOP2) in ONE pass over the
+// positions, f16 x f16 -> f32 cooperative matrices in 16 x 16 tiles: a workgroup of 256 threads (256 / SG subgroups)
+// takes 64 rows of one head and walks its positions 32 at a time. What chain_relattn_coop.comp spent its time on, and
+// what this does instead (RX 9060 XT, Inkling-2-Mini, a 1024-row chunk after 15360 positions on an int4 ring: 0.7-1.2
+// useful TFLOPS):
+//   two passes (the max and sum, then P V): Q K^T twice and K staged twice a block. Here the softmax runs against a
+//     reference maximum per row (m), first the sink (or the row's first score), raised only when a block's maximum
+//     passes it by more than LAZY: then the row's sum and accumulators are scaled by exp(m - m'), the accumulators 16
+//     rows at a time through shared memory. P = exp(score - m) <= e^LAZY fits f16; the output is O / l at the end;
+//   the bias, sum_j r[row][j] relp[j][d] from 16 global reads, three times a score: here once a block, from the
+//     block's slice of relp in shared memory (d = qpos - t takes BR + BC - 1 values there), and not at all in a block
+//     whose every distance is past ext;
+//   the ring read an element a load (a code word and its group's scale again for each of its 8 codes): here a word a
+//     thread, its 8 codes and one scale, K and V staged together once a block.
+// score = tau[s] * (q . k * scale + (d < ext ? bias(d) : 0)), as chain_relattn.comp's; the ring's formats (KVF) and the
+// step's own rows from kvs as chain_relattn_coop.comp reads them; Q (times scale), K, V and P rounded to f16, so the
+// result is mode 0's to that rounding (about 1e-3 relative). HD 64 or 128; d_rel <= DR (16 or 32). Shared: <= 56 KB.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const int HD = 128;
+layout(constant_id = 1) const int SG = 64;
+layout(constant_id = 2) const int KVF = 1;
+layout(constant_id = 3) const int DR = 16;   // d_rel at most (16 or 32)
+#define BR 64                    // rows a workgroup: 4 row tiles
+#define BC 32                    // positions a block: 2 key tiles
+#define NDT (HD / 16)            // dim tiles
+#define NSUB (256 / SG)          // subgroups
+#define OT (4 * NDT / NSUB)      // output tiles a subgroup
+#define ND (BR + BC - 1)         // the distances a block's (row, key) pairs take
+#define LAZY 8.0                 // the reference maximum is raised past this margin only
+
+layout(std430, binding = 0) readonly buffer QB { float q[]; };
+layout(std430, binding = 1) readonly buffer KB { float kc[]; };
+layout(std430, binding = 2) readonly buffer VB { float vc[]; };
+layout(std430, binding = 1) readonly buffer KBH { uint kch[]; };
+layout(std430, binding = 2) readonly buffer VBH { uint vch[]; };
+layout(std430, binding = 3) writeonly buffer OB { float o[]; };
+layout(std430, binding = 4) readonly buffer SB { float kvs[]; };
+layout(std430, binding = 5) readonly buffer RB { float r[]; };
+layout(std430, binding = 6) readonly buffer PB { float relp[]; };
+layout(std430, binding = 7) readonly buffer TB { float tau[]; };
+
+layout(push_constant) uniform P {   // chain_relattn.comp's, its mode and nc unused
+    int S, H, KVH, hd, pos_base, cap, window, ext, d_rel;
+    int q_off, q_row, o_off, o_row;
+    int k_off, v_off, ks_off, vs_off, kv_row;
+    int r_off, r_row, relp_off, tau_off;
+    float scale;
+    int has_sink, sink_off;
+    int s0;
+    int mode, nc;
+} p;
+
+const float NEG = -1e30;
+shared float16_t sq[4 * NDT * 256];   // Q * scale, tiles (row tile, dim tile)
+shared float16_t sk[2 * NDT * 256];   // the block's K, tiles (key tile, dim tile)
+shared float16_t sv[2 * NDT * 256];   // and its V
+shared float16_t sp[4 * 2 * 256];     // P, tiles (row tile, key tile)
+shared float ss[NDT * 256 > 4 * 2 * 256 ? NDT * 256 : 4 * 2 * 256];   // the scores; a row tile's accumulators
+shared float rsh[BR * DR];            // the rows' bias weights
+shared float srel[DR * ND];           // the block's relp slice, srel[j * ND + (row - key + BC - 1)]
+shared float red[BR * 4];             // the rows' partial maxima, then sums
+shared float alf[BR];                 // a block's rescale of each row (1: none)
+shared float lsh[BR];                 // the rows' sums, for the output
+shared float tsh[BR];                 // the rows' tau
+shared int t0s[BR], qps[BR];          // the rows' first position and qpos (qpos -1: no row)
+shared int flag;                      // a row of the block needs its accumulators rescaled
+
+// 8 dims of a position's K or V, from dim d (a multiple of 8): the ring's word (int4, float16) or values
+void ring8(bool isv, int tp, int kvh, int d, out float v[8]) {
+    if (tp >= p.pos_base) {
+        const int b = (isv ? p.vs_off : p.ks_off) + (tp - p.pos_base) * p.kv_row + kvh * HD + d;
+        for (int n = 0; n < 8; n++) v[n] = kvs[b + n];
+        return;
+    }
+    const int i = ((isv ? p.v_off : p.k_off)) + (kvh * p.cap + tp % p.cap) * HD + d;   // element index
+    if (KVF == 3) {
+        const uint w = isv ? vch[i >> 3] : kch[i >> 3];
+        const float s = uintBitsToFloat(isv ? vch[((p.KVH * p.cap * p.hd) >> 3) + (i >> 5)] : kch[((p.KVH * p.cap * p.hd) >> 3) + (i >> 5)]);
+        for (int n = 0; n < 8; n++) v[n] = float(int((w >> (4 * n)) & 15u) - 8) * s;
+    } else if (KVF == 2) {
+        const float s = uintBitsToFloat(isv ? vch[((p.KVH * p.cap * p.hd) >> 2) + i / p.hd] : kch[((p.KVH * p.cap * p.hd) >> 2) + i / p.hd]);
+        for (int h = 0; h < 2; h++) {
+            const uint w = isv ? vch[(i >> 2) + h] : kch[(i >> 2) + h];
+            for (int n = 0; n < 4; n++) v[4 * h + n] = float(bitfieldExtract(int(w), 8 * n, 8)) * s;
+        }
+    } else if (KVF == 1) {
+        for (int h = 0; h < 4; h++) {
+            const vec2 x = unpackHalf2x16(isv ? vch[(i >> 1) + h] : kch[(i >> 1) + h]);
+            v[2 * h] = x.x; v[2 * h + 1] = x.y;
+        }
+    } else {
+        for (int n = 0; n < 8; n++) v[n] = isv ? vc[i + n] : kc[i + n];
+    }
+}
+// the block's K and V (a word, 8 dims, a thread a step), zeros past thi
+void stage(int tb, int thi, int kvh, int t) {
+    for (int e = t; e < 2 * BC * (HD / 8); e += 256) {
+        const bool isv = e >= BC * (HD / 8);
+        const int w = isv ? e - BC * (HD / 8) : e, key = w / (HD / 8), d = (w - key * (HD / 8)) * 8, tp = tb + key;
+        float v[8];
+        if (tp <= thi) ring8(isv, tp, kvh, d, v);
+        else for (int n = 0; n < 8; n++) v[n] = 0.0;
+        const int o = ((key >> 4) * NDT + (d >> 4)) * 256 + (key & 15) * 16 + (d & 15);
+        for (int n = 0; n < 8; n++) {
+            if (isv) sv[o + n] = float16_t(v[n]);
+            else sk[o + n] = float16_t(v[n]);
+        }
+    }
+}
+void scores(int sgid) {   // ss = Q K^T for the block
+    for (int tile = sgid; tile < 8; tile += NSUB) {
+        const int ri = tile >> 1, kj = tile & 1;
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        [[unroll]] for (int dt = 0; dt < NDT; dt++) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+            coopMatLoad(a, sq, (ri * NDT + dt) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, sk, (kj * NDT + dt) * 256, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            c = coopMatMulAdd(a, b, c);
+        }
+        coopMatStore(c, ss, (ri * 2 + kj) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
+
+void main() {
+    const int t = int(gl_LocalInvocationID.x), sgid = t / SG;
+    const int h = int(gl_WorkGroupID.y), r0 = int(gl_WorkGroupID.x) * BR, kvh = h / (p.H / p.KVH);
+    const int row = t >> 2, part = t & 3;   // the softmax: 4 threads a row, 8 positions each
+    for (int e = t; e < BR * HD; e += 256) {
+        const int rr = e / HD, d = e - rr * HD, i = r0 + rr;
+        const float v = i < p.S ? q[p.q_off + i * p.q_row + h * HD + d] * p.scale : 0.0;
+        sq[((rr >> 4) * NDT + (d >> 4)) * 256 + (rr & 15) * 16 + (d & 15)] = float16_t(v);
+    }
+    for (int e = t; e < BR * DR; e += 256) {
+        const int rr = e / DR, j = e - rr * DR, i = r0 + rr;
+        rsh[e] = i < p.S && j < p.d_rel ? r[p.r_off + i * p.r_row + h * p.d_rel + j] : 0.0;
+    }
+    if (t < BR) {
+        const int i = r0 + t, qp = p.pos_base + p.s0 + i;
+        const bool rv = i < p.S;
+        qps[t] = rv ? qp : -1;
+        t0s[t] = rv ? (p.window > 0 ? max(0, qp - p.window + 1) : 0) : 0;
+        tsh[t] = rv ? tau[p.tau_off + i] : 0.0;
+    }
+    const int rl = min(p.S, r0 + BR) - 1, qf = p.pos_base + p.s0 + r0, ql = p.pos_base + p.s0 + rl;
+    const int tlo = p.window > 0 ? max(0, qf - p.window + 1) : 0, thi = ql;
+    const bool rv = r0 + row < p.S;
+    // the row's reference maximum and sum (the sink joins the sum as exp(sink - m) = 1)
+    float m = rv && p.has_sink != 0 ? tau[p.sink_off + (r0 + row) * p.H + h] : NEG;
+    float l = rv && p.has_sink != 0 ? 1.0 : 0.0;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[OT];
+    [[unroll]] for (int u = 0; u < OT; u++) acc[u] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    bool accnz = false;   // the accumulators hold something (uniform)
+
+    for (int tb = tlo; tb <= thi; tb += BC) {
+        // the block's distances: d = qf - tb + (row - key) for row - key + BC - 1 in [0, ND)
+        const int dlo = qf - tb - (BC - 1);
+        const bool biased = dlo < p.ext;
+        barrier();   // the previous block's P V is done with sk, sv and sp
+        stage(tb, thi, kvh, t);
+        if (biased)
+            for (int e = t; e < DR * ND; e += 256) {
+                const int j = e / ND, x = e - j * ND, d = dlo + x;
+                srel[e] = j < p.d_rel && d >= 0 && d < p.ext ? relp[p.relp_off + j * p.ext + d] : 0.0;
+            }
+        if (t == 0) flag = 0;
+        barrier();
+        scores(sgid);
+        barrier();
+        // this thread's 8 scores of its row, its partial maximum
+        float sc[8], mt = NEG;
+        const int qp = qps[row], tr0 = t0s[row];
+        [[unroll]] for (int j = 0; j < 8; j++) {
+            const int key = part * 8 + j, tp = tb + key;
+            if (tp < tr0 || tp > qp) { sc[j] = NEG; continue; }
+            float bias = 0.0;
+            if (biased && qp - tp < p.ext) {
+                const int x = row - key + BC - 1;
+                for (int jj = 0; jj < DR; jj++) bias += rsh[row * DR + jj] * srel[jj * ND + x];
+            }
+            sc[j] = tsh[row] * (ss[((row >> 4) * 2 + (key >> 4)) * 256 + (row & 15) * 16 + (key & 15)] + bias);
+            mt = max(mt, sc[j]);
+        }
+        red[row * 4 + part] = mt;
+        barrier();
+        const float bm = max(max(red[row * 4], red[row * 4 + 1]), max(red[row * 4 + 2], red[row * 4 + 3]));
+        // the reference: the first score a row has, or raised when the block passes it by more than LAZY
+        float a = 1.0;
+        bool rs = false;   // a reference that rises over a sum: the row's accumulators need scaling
+        if (bm > NEG) {
+            if (m <= NEG) { m = bm; a = 0.0; }   // the row's first score: nothing accumulated (l is 0)
+            else if (bm > m + LAZY) { a = exp(m - bm); m = bm; rs = true; }
+        }
+        if (part == 0) {
+            alf[row] = a;
+            if (rs && accnz) flag = 1;
+        }
+        float ps = 0.0;
+        [[unroll]] for (int j = 0; j < 8; j++) {
+            const int key = part * 8 + j;
+            const float16_t pv = float16_t(sc[j] > NEG ? exp(sc[j] - m) : 0.0);
+            ps += float(pv);
+            sp[((row >> 4) * 2 + (key >> 4)) * 256 + (row & 15) * 16 + (key & 15)] = pv;
+        }
+        barrier();   // the maxima are read: the sums take their place
+        red[row * 4 + part] = ps;
+        barrier();
+        l = l * a + red[row * 4] + red[row * 4 + 1] + red[row * 4 + 2] + red[row * 4 + 3];
+        if (flag != 0) {   // rare: a row's reference rose with something accumulated; its accumulators scaled
+            for (int ri = 0; ri < 4; ri++) {
+                barrier();
+                [[unroll]] for (int u = 0; u < OT; u++) {
+                    const int ot = sgid + NSUB * u;
+                    if (ot / NDT == ri) coopMatStore(acc[u], ss, (ot - ri * NDT) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                barrier();
+                for (int e = t; e < 16 * HD; e += 256) {
+                    const int rr = e / HD, d = e - rr * HD;
+                    ss[(d >> 4) * 256 + rr * 16 + (d & 15)] *= alf[ri * 16 + rr];
+                }
+                barrier();
+                [[unroll]] for (int u = 0; u < OT; u++) {
+                    const int ot = sgid + NSUB * u;
+                    if (ot / NDT == ri) coopMatLoad(acc[u], ss, (ot - ri * NDT) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                }
+            }
+        }
+        // P V into the accumulators
+        [[unroll]] for (int u = 0; u < OT; u++) {
+            const int ot = sgid + NSUB * u, ri = ot / NDT, dt = ot - ri * NDT;
+            [[unroll]] for (int kj = 0; kj < 2; kj++) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
+                coopMatLoad(pa, sp, (ri * 2 + kj) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(vb, sv, (kj * NDT + dt) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                acc[u] = coopMatMulAdd(pa, vb, acc[u]);
+            }
+        }
+        accnz = true;
+    }
+    if (part == 0) lsh[row] = l;
+    // the output, O / l, a row tile at a time through ss (16 rows x HD floats: NDT tiles)
+    for (int ri = 0; ri < 4; ri++) {
+        barrier();
+        [[unroll]] for (int u = 0; u < OT; u++) {
+            const int ot = sgid + NSUB * u;
+            if (ot / NDT == ri) coopMatStore(acc[u], ss, (ot - ri * NDT) * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        for (int e = t; e < 16 * HD; e += 256) {
+            const int rr = e / HD, d = e - rr * HD, i = r0 + ri * 16 + rr;
+            const float lv = lsh[ri * 16 + rr];
+            if (i < p.S) o[p.o_off + i * p.o_row + h * HD + d] = lv > 0.0 ? ss[(d >> 4) * 256 + rr * 16 + (d & 15)] / lv : 0.0;
+        }
+    }
+}

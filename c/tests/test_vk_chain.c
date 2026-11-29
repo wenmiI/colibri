@@ -923,18 +923,26 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     }
     /* the matrix units (chain_relattn_coop.comp, vkc_relattn_coop) on the float32 ring: within f16's rounding of the
      * reference, on a device with cooperative matrices (where it does not run, nothing is checked) */
-    if (S >= 64 && dr <= 32 && (hd == 64 || hd == 128)) {
-        vkc_relattn_coop(1);
-        VkcStats c0; vkc_stats(&c0);
-        vkc_begin(); int okc = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
-        VkcStats c1; vkc_stats(&c1);
-        vkc_relattn_coop(0);
-        if (c1.relattn_coop > c0.relattn_coop) {
-            double ec = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
-            CHECK(okc && ec < 5e-3, "relattn coop S %d pos %d window %d hd %d heads %d/%d: err %.2e", S, pos_base, window, hd, H, KVH, ec);
-            printf("  relattn coop S %d pos %d window %d hd %d sink %d: err %.2e against float32's reference\n", S, pos_base, window, hd, sink, ec);
+    /* both kernels: chain_relattn_coop2.comp (one pass; d_rel <= 16) and chain_relattn_coop.comp (two) */
+    if (S >= 64 && dr <= 32 && (hd == 64 || hd == 128))
+        for (int k2 = 1; k2 >= 0; k2--) {
+            vkc_relattn_coop(1);
+            const int w2 = vkc_relattn_coop2(k2);
+            VkcStats c0; vkc_stats(&c0);
+            vkc_begin(); int okc = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+            VkcStats c1; vkc_stats(&c1);
+            vkc_relattn_coop2(w2);
+            vkc_relattn_coop(0);
+            const int ran2 = c1.relattn_coop2 > c0.relattn_coop2;
+            if (k2 && !ran2) continue;   /* d_rel past 16, or no pipeline: the two-pass kernel below */
+            if (c1.relattn_coop > c0.relattn_coop) {
+                double ec = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
+                CHECK(okc && ec < 5e-3, "relattn coop%s S %d pos %d window %d hd %d heads %d/%d: err %.2e", ran2 ? "2" : "", S,
+                      pos_base, window, hd, H, KVH, ec);
+                printf("  relattn coop%s S %d pos %d window %d hd %d sink %d: err %.2e against float32's reference\n",
+                       ran2 ? "2" : "", S, pos_base, window, hd, sink, ec);
+            }
         }
-    }
     /* the ring in int8 with a scale a row (vkc_relattn_kv8, kv8.h; its offsets 0): mode 0 and the tiles the same bits
      * again, the values within int8's rounding of the reference; and chain_cp2q8.comp writes a ring's float32 rows as
      * kv8.h packs them (a code within one: the device's division need not round as the host's) */
@@ -4803,6 +4811,62 @@ static void bench_relattn_dec(void) {
     free(q); free(r); free(relp); free(scr);
 }
 
+/* COLI_VK_CHAIN_BENCH=relattn_prompt: a prompt chunk's attention (vkc_relattn, S rows, the matrix units' path where
+ * the device has it) at the end of N positions, Inkling-2-Mini's shape (24 heads, 8 KV heads, hd 128, d_rel 16,
+ * rel_extent 1024, a sink) on an int4 ring (KV4, as served) with random values, a global layer (window 0) and a
+ * sliding one (window 1024). COLI_BENCH_N: the positions before the chunk (0,4096,15360); COLI_BENCH_S: the chunk's
+ * rows (1024). Per call: the wall time over 4 calls a frame and the attention's useful TFLOPS (QK and PV, causal). */
+static void bench_relattn_prompt(void) {
+    const int H = 24, KVH = 8, hd = 128, dr = 16, ext = 1024, kvd = KVH * hd;
+    const char *ne = getenv("COLI_BENCH_N"), *se = getenv("COLI_BENCH_S");
+    long ns[16]; int nn = 0;
+    char buf[256]; snprintf(buf, sizeof buf, "%s", ne && *ne ? ne : "0,4096,15360");
+    for (char *t = strtok(buf, ","); t && nn < 16; t = strtok(NULL, ",")) ns[nn++] = atol(t);
+    const int S = se && atoi(se) > 0 ? atoi(se) : 1024;
+    float *q = fvec((size_t)S * H * hd, 1.f), *r = fvec((size_t)S * H * dr, 0.5f), *relp = fvec((size_t)dr * ext, 0.5f);
+    float *tau = malloc(((size_t)S + (size_t)S * H) * sizeof *tau);
+    for (size_t i = 0; i < (size_t)S + (size_t)S * H; i++) tau[i] = i < (size_t)S ? 1.f : 0.5f;
+    float *scr = fvec((size_t)2 * S * kvd, 1.f);
+    VkcBuf *qb = up(q, (size_t)S * H * hd), *rb = up(r, (size_t)S * H * dr), *pb = up(relp, (size_t)dr * ext),
+           *tb = up(tau, (size_t)S + (size_t)S * H), *sb = up(scr, (size_t)2 * S * kvd), *ob = vkc_buf((size_t)S * H * hd * 4, VKC_DEV);
+    printf("relattn prompt, %d rows after N positions (H %d, KVH %d, hd %d, int4 ring): ms a call, useful TFLOPS\n", S, H, KVH, hd);
+    const int w4 = vkc_relattn_kv4(1);
+    for (int k = 0; k < nn; k++) {
+        const long N = ns[k], cap = N + S;
+        const size_t rows = (size_t)KVH * cap, nq = rows * hd, b4 = nq / 2 + nq / 32 * 4;
+        float *kv = fvec(nq, 1.f);
+        uint8_t *k4 = malloc(b4);
+        kv4_pack_rows(k4, (float *)(k4 + nq / 2), kv, (int64_t)rows, hd);
+        VkcBuf *kb = vkc_buf(b4, VKC_UP), *vb = vkc_buf(b4, VKC_UP);
+        memcpy(vkc_ptr(kb), k4, b4); memcpy(vkc_ptr(vb), k4, b4);
+        free(kv); free(k4);
+        for (int w = 0; w < 2; w++) {
+            const int window = w ? 1024 : 0;
+            VkcRelAttn p = {S, H, KVH, hd, (int)N, (int)cap, window, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, S * kvd, kvd,
+                            0, H * dr, 0, 0, 1.f / sqrtf((float)hd), 1, S};
+            /* useful work: each row's positions (causal, or its window), QK and PV, 2 flops a multiply-add */
+            double pairs = 0;
+            for (long i = 0; i < S; i++) { long qp = N + i, lo = window ? (qp - window + 1 > 0 ? qp - window + 1 : 0) : 0; pairs += (double)(qp - lo + 1); }
+            const double flops = pairs * H * hd * 4.0;
+            vkc_begin(); int ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+            VkcStats c0; vkc_stats(&c0);
+            double t0 = bnow();
+            vkc_begin();
+            for (int i = 0; i < 4 && ok; i++) ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p);
+            vkc_submit(1);
+            double ms = (bnow() - t0) * 1e3 / 4;
+            VkcStats c1; vkc_stats(&c1);
+            printf("  N %6ld %-8s %8.2f ms  %6.2f TFLOPS%s%s\n", N, window ? "sliding" : "global", ms, flops / (ms * 1e9),
+                   c1.relattn_coop > c0.relattn_coop ? "  (matrix units)" : c1.relattn_tile > c0.relattn_tile ? "  (tiles)" : "",
+                   ok ? "" : "  FAILED");
+        }
+        vkc_free(kb); vkc_free(vb);
+    }
+    vkc_relattn_kv4(w4);
+    vkc_free(qb); vkc_free(rb); vkc_free(pb); vkc_free(tb); vkc_free(sb); vkc_free(ob);
+    free(q); free(r); free(relp); free(tau); free(scr);
+}
+
 int main(int argc, char **argv) {
     test_hyb_gate();   /* no device needed */
     const char *spv = argc > 1 ? argv[1] : "shaders/qmatmul.spv";
@@ -4820,6 +4884,7 @@ int main(int argc, char **argv) {
     if (getenv("COLI_VK_CHAIN_BENCH")) {
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "bd")) bench_bd();
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "relattn")) { bench_relattn_dec(); return 0; }
+        if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "relattn_prompt")) { bench_relattn_prompt(); return 0; }
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "small")) bench_small();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "moe")) bench_moe();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "xb")) bench_xb();
