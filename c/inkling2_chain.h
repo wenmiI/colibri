@@ -441,6 +441,12 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m) {
         ch->kc[i] = ink2c_dev_buf(nb);
         ch->vc[i] = ink2c_dev_buf(nb);
         if (!ch->kc[i] || !ch->vc[i]) { ch->max_t = 0; ch->hostK = NULL; return 0; }
+        if (g_ink_bench_base && cap >= m->max_t) {   /* INK2_DECODE_BENCH: the zeros made here, not read from the host's cache */
+            if (!vkc_begin() || !vkc_zero(ch->kc[i], 0, nb / 4) || !vkc_zero(ch->vc[i], 0, nb / 4) || !vkc_submit(1)) {
+                ch->max_t = 0; ch->hostK = NULL; return 0;
+            }
+            ch->dlo[i] = ch->dhi[i] = 0;
+        }
     }
     /* the split attention's partials: a decode step's rows (VKC_DMOE_ROWS) at the whole context;
      * without them every step's attention runs whole, as before */

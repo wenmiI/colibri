@@ -3029,6 +3029,14 @@ static void host_init(long long all) {
     long long left = all - T.dmax[0] - T.dmax[1];
     if (left <= 0) return;
     const double GiB = 1073741824.0;
+    /* the RAM the kernel holds unseen (a GPU driver's pages after an earlier run) back first: the pool is sized from
+     * MemAvailable, which does not count it (compat_mem_reclaim; COLI_MEM_RECLAIM=0 off) */
+    if (!(g && *g)) {
+        const double back = compat_mem_reclaim();
+        if (back > 0.25)
+            fprintf(stderr, VKT_TAG " tier %s: the kernel gave back %.1f GB of RAM it held unseen before the host pool was sized "
+                            "(COLI_MEM_RECLAIM=0 skips it)\n", T.engine, back);
+    }
     double want = g && *g ? atof(g) * GiB : (double)mem_available() - 4.0 * GiB - (double)T.c.ram_later;
     /* The driver's heap for the system RAM the device reads (coli_vk_tier_host_heap_room) is
      * not all the RAM: about half of it on Windows, three quarters with NVIDIA's on Linux.

@@ -1943,6 +1943,10 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
     int nsp = 0; for (int i = layer_begin; i < layer_end; i++) nsp += c->sparse[i];
     int64_t slotb = m->xq ? m->rb13*2*I + m->rb2*D + (m->ns13+m->ns2)*4
                   : m->quant_bits ? 3*I*D + (2*I+D)*4 : 3*I*D*4;
+    if (cap <= 0) {   /* the auto cap: the RAM the kernel holds unseen back first (compat_mem_reclaim) */
+        const double back = compat_mem_reclaim();
+        if (back > 0.25) fprintf(stderr, "[cap auto] the kernel gave back %.1f GB of RAM it held unseen (COLI_MEM_RECLAIM=0 skips it)\n", back);
+    }
     double avail_auto = cap <= 0 ? mem_avail_bytes() : 0;
 #ifdef COLI_VULKAN
     /* the device opens here, before the expert cache is sized: with the dense matrices on
@@ -2650,6 +2654,7 @@ static void shared_experts_cpu(Model *m, Layer *l, const float *x, int S,
 /* the positions the plan (coli_kv_plan.h) holds the KV caches at from the first request (0: grown as requests
  * ask, as before), set where the device's mirrors at the whole served context fit (ink2c_plan_bytes, ink2cc) */
 static int g_ink_kv_plan_t;
+static int g_ink_bench_base;   /* INK2_DECODE_BENCH's positions of zeros: the chain zeroes its mirrors instead of uploading them */
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* ---- the routed-expert tier (vk_tier.c on Vulkan; on CUDA, cu_tier.c: XT) ------
  * With the tier on, one MoE layer runs per block of rows: the block's resident
@@ -2851,58 +2856,7 @@ static void ink_vk_tmp_free(Slot *s) {
 static int  ink_vk_load(void *ctx, int layer, int e, VktExpertSrc *src, void **h);
 static void ink_vk_unhold(void *ctx, void *h);
 static int  ink_vk_load_batch(void *ctx, int layer, const int *e, int n, VktExpertSrc *srcs, void **h);
-/* COLI_KV_FILE=<dir>: the host's K/V of the layers that keep the whole context (the global ones)
- * in a sparse file there, mapped, which the kernel pages. The dense chain's mirrors are the working
- * copy; the host's is read when the CPU steps or a mirror is made again, so its pages need not hold
- * the RAM the tier's host pool and the expert cache could have. The sliding layers' rings, and any
- * layer under 64 MiB, stay in RAM; a file that cannot be made leaves that layer in RAM too. */
-static const char *ink_kv_dir(void) {
-    static int r; static const char *d;
-    if (!r) { r = 1; d = getenv("COLI_KV_FILE"); if (d && !*d) d = NULL; }
-    return d;
-}
-static int ink_kv_in_file(const Cfg *c, int i, int max_t) {
-#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
-    const int64_t rows = kv_ring_rows(c, i, max_t);
-    return ink_kv_dir() && rows == max_t && 4 * (int64_t)L_KV(c, i) * rows * L_HD(c, i) >= ((int64_t)64 << 20);
-#else
-    (void)c; (void)i; (void)max_t;
-    return 0;
-#endif
-}
-#define INK_KV_MAPS 1024
-static struct { void *p; size_t n; } g_ink_kv_map[INK_KV_MAPS];
-static int g_ink_kv_maps;
-static float *kv_buf(int64_t n, int file) {
-#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
-    if (file && g_ink_kv_maps < INK_KV_MAPS) {
-        char path[4096];
-        snprintf(path, sizeof path, "%s/colibri-kv-XXXXXX", ink_kv_dir());
-        const size_t bytes = (size_t)n * sizeof(float);
-        int fd = mkstemp(path);
-        if (fd >= 0) {
-            unlink(path);   /* gone with the process */
-            void *p = ftruncate(fd, (off_t)bytes) == 0 ? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
-            close(fd);
-            if (p != MAP_FAILED) {
-                g_ink_kv_map[g_ink_kv_maps].p = p; g_ink_kv_map[g_ink_kv_maps++].n = bytes;
-                return (float *)p;
-            }
-        }
-        fprintf(stderr, "[kv] COLI_KV_FILE=%s: no mapped file (%s); this layer's K/V in RAM\n", ink_kv_dir(), strerror(errno));
-    }
-#else
-    (void)file;
-#endif
-    return falloc(n);
-}
-static void kv_buf_free(float *p) {
-#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
-    for (int k = 0; p && k < g_ink_kv_maps; k++)
-        if (g_ink_kv_map[k].p == p) { munmap(p, g_ink_kv_map[k].n); g_ink_kv_map[k] = g_ink_kv_map[--g_ink_kv_maps]; return; }
-#endif
-    free(p);
-}
+static int ink_kv_in_file(const Cfg *c, int i, int max_t);   /* COLI_KV_FILE, before kv_alloc */
 /* The KV a serve allocates once it runs (every slot at the whole context; kv_alloc's
  * rows), which the tier's host pool must leave in RAM (not the layers in COLI_KV_FILE's file). */
 static int ink_ctx_max(void);
@@ -4099,6 +4053,58 @@ static void state_reset(Model *m) {
 #endif
 }
 
+/* COLI_KV_FILE=<dir>: the host's K/V of the layers that keep the whole context (the global ones)
+ * in a sparse file there, mapped, which the kernel pages. The dense chain's mirrors are the working
+ * copy; the host's is read when the CPU steps or a mirror is made again, so its pages need not hold
+ * the RAM the tier's host pool and the expert cache could have. The sliding layers' rings, and any
+ * layer under 64 MiB, stay in RAM; a file that cannot be made leaves that layer in RAM too. */
+static const char *ink_kv_dir(void) {
+    static int r; static const char *d;
+    if (!r) { r = 1; d = getenv("COLI_KV_FILE"); if (d && !*d) d = NULL; }
+    return d;
+}
+static int ink_kv_in_file(const Cfg *c, int i, int max_t) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    const int64_t rows = kv_ring_rows(c, i, max_t);
+    return ink_kv_dir() && rows == max_t && 4 * (int64_t)L_KV(c, i) * rows * L_HD(c, i) >= ((int64_t)64 << 20);
+#else
+    (void)c; (void)i; (void)max_t;
+    return 0;
+#endif
+}
+#define INK_KV_MAPS 1024
+static struct { void *p; size_t n; } g_ink_kv_map[INK_KV_MAPS];
+static int g_ink_kv_maps;
+static float *kv_buf(int64_t n, int file) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    if (file && g_ink_kv_maps < INK_KV_MAPS) {
+        char path[4096];
+        snprintf(path, sizeof path, "%s/colibri-kv-XXXXXX", ink_kv_dir());
+        const size_t bytes = (size_t)n * sizeof(float);
+        int fd = mkstemp(path);
+        if (fd >= 0) {
+            unlink(path);   /* gone with the process */
+            void *p = ftruncate(fd, (off_t)bytes) == 0 ? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+            close(fd);
+            if (p != MAP_FAILED) {
+                g_ink_kv_map[g_ink_kv_maps].p = p; g_ink_kv_map[g_ink_kv_maps++].n = bytes;
+                return (float *)p;
+            }
+        }
+        fprintf(stderr, "[kv] COLI_KV_FILE=%s: no mapped file (%s); this layer's K/V in RAM\n", ink_kv_dir(), strerror(errno));
+    }
+#else
+    (void)file;
+#endif
+    return falloc(n);
+}
+static void kv_buf_free(float *p) {
+#if defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__)
+    for (int k = 0; p && k < g_ink_kv_maps; k++)
+        if (g_ink_kv_map[k].p == p) { munmap(p, g_ink_kv_map[k].n); g_ink_kv_map[k] = g_ink_kv_map[--g_ink_kv_maps]; return; }
+#endif
+    free(p);
+}
 static void kv_alloc(Model *m, int max_t) {
     Cfg *c = &m->c;
     if (m->K && max_t <= m->max_t) return;   /* reuse across prompts when big enough */
@@ -4236,6 +4242,7 @@ static void generate_stream(Model *m, Tok *T, const char *prompt, int n_new,
             memset(m->K[i], 0, n); memset(m->V[i], 0, n);
         }
         m->kv_len = base;
+        g_ink_bench_base = base;
         fprintf(stderr, "[bench] INK2_DECODE_BENCH: the prompt at position %d, after %d positions of zeros\n", base, base);
     }
     printf("[%d prompt tokens%s] %s", np, naud ? " incl. audio" : "", naud ? "" : prompt);

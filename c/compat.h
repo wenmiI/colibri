@@ -1045,6 +1045,40 @@ static inline double compat_mem_available_gb(void){
     return avail;
 }
 
+/* The RAM the kernel holds and gives back only under pressure, which MemAvailable does not count: after a
+ * GPU run, an exited engine's driver pages and file-read buffers. On a 32 GB Linux machine with an RX 9060 XT,
+ * after two runs of Inkling-2 with the tier's host pool, MemAvailable read 15.1 GB, and touching the free memory
+ * once made it 22.8. compat_mem_reclaim does that before an engine sizes anything from free RAM (the tier's host
+ * pool, the expert cache): it maps the free memory less 1 GiB, writes a byte a page and unmaps it, so the
+ * kernel's free pages come near its own reserve and its caches give their pages back. Linux only; not under a
+ * container's memory limit (touching to the host's free memory there would meet the container's OOM killer);
+ * skipped where MemFree is under 4 GiB; COLI_MEM_RECLAIM=0 off. Returns the GB MemAvailable rose by. */
+static inline double compat_mem_reclaim(void){
+#if defined(__linux__)
+    const char *e = getenv("COLI_MEM_RECLAIM");
+    if(e && *e == '0') return 0;
+    uint64_t lim, room;
+    if(compat_cgroup_room("/sys/fs/cgroup", "/proc/self/cgroup", &lim, &room)) return 0;
+    double memfree = 0, kb;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if(!f) return 0;
+    char ln[256];
+    while(fgets(ln, sizeof ln, f)) if(sscanf(ln, "MemFree: %lf", &kb) == 1){ memfree = kb * 1024.0; break; }
+    fclose(f);
+    if(memfree < 4.0 * 1073741824.0) return 0;
+    const double before = compat_mem_available_gb();
+    const size_t n = (size_t)(memfree - 1073741824.0);
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if(p == MAP_FAILED) return 0;
+    const long pg = sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096;
+    for(size_t o = 0; o < n; o += (size_t)pg) ((volatile char *)p)[o] = 1;
+    munmap(p, n);
+    return compat_mem_available_gb() - before;
+#else
+    return 0;
+#endif
+}
+
 /* --- the monotonic clock and the peak resident set, one definition for the engines ---
  * Each engine had its own copy, and the copies of rss_gb had come to disagree: GiB in most,
  * GB in DeepSeek V4.1 and MiMo, and GLM-5.3 divided macOS's bytes as if they were KB (a
