@@ -1,7 +1,8 @@
 #version 450
 // chain_relattn_dec.comp's split decode for an int4 ring (KV4: codes + 8, two a byte, low nibble first, then a
-// float32 scale a group of 32 dims after every row's codes) and one row a workgroup (mode 0), on the integer dot
-// product. Its partials are chain_relattn_dec.comp's, [m, l, acc[hd]] at (((s0 + s) * H + h) * nc + c) * (hd + 2),
+// float32 scale a group of 32 dims after every row's codes), on the integer dot product: R rows a workgroup, 1
+// (a row of a sliding layer's step, WorkGroupID.y) or a windowless layer's whole step of R rows (a verify's, INK2_MTP:
+// each code word read once for all of them, as chain_relattn_dec.comp's mode 1). Its partials are chain_relattn_dec.comp's, [m, l, acc[hd]] at (((s0 + s) * H + h) * nc + c) * (hd + 2),
 // and its mode 2 joins them; but a workgroup's c is a block of CH sub-chunks of 128 positions (nc the blocks), under
 // one online softmax: an int4 ring gives a 128-position chunk only 20 KiB to read, and the queries' load, their int8
 // form and the partials' write cost about as much again.
@@ -20,7 +21,7 @@
 //                (the nibble in the mantissa of 1024.0 in a float16 pair); the 8 lanes added by clustered adds.
 // The int8 queries make the scores approximate to their rounding (llama.cpp quantizes a query to int8 against a
 // quantized K too); the weighted V is exact to fp32.
-// Limits: hd a multiple of 32 and <= 128, d_rel <= 16, G <= 4.
+// Limits: hd a multiple of 32 and <= 128, d_rel <= 16, G <= 4, R <= 4 (the accumulators: R * G * 8 a thread).
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
@@ -28,6 +29,7 @@
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const int G = 3;
 layout(constant_id = 1) const int CH = 4;   // the 128-position sub-chunks a workgroup, under one online softmax
+layout(constant_id = 2) const int R = 1;    // the step's rows a workgroup: 1, or a windowless layer's S
 
 layout(std430, binding = 0) readonly buffer QB { float q[]; };
 layout(std430, binding = 1) readonly buffer KBU { uvec4 ku4[]; };
@@ -52,44 +54,50 @@ layout(push_constant) uniform P {   // chain_relattn_dec.comp's
 
 const float NEG = -3.0e38;
 const int NONE = -1000000;   // no position: below every step row's -1 - k
-shared float qs[G * 128];    // the heads' queries (the step's own rows, in float32, read them whole)
-shared int qpk[G * 32];      // the queries in int8: a code word's even dims' 4 bytes, then its odd dims'
-shared float qsc[G * 4];     // a (head, group of 32)'s int8 scale
-shared int qsm[G * 4];       // and the sum of its int8 values
-shared float rs[G * 16];     // the heads' bias weights
-shared float pe[G * 128];    // the heads' exps over the chunk's positions
-shared vec4 sred[4];         // the subgroups' maxima and sums, a head a component
+const int PM = R * G;        // the (row, head) pairs of a workgroup, pair rr * G + k
+shared float qs[PM * 128];   // the pairs' queries (the step's own rows, in float32, read them whole)
+shared ivec4 qpk[PM * 8];    // the queries in int8: a group's code words' even dims' 4 bytes, then their odd dims'
+shared float qsc[PM * 4];    // a (pair, group of 32)'s int8 scale
+shared int qsm[PM * 4];      // and the sum of its int8 values
+shared float rs[PM * 16];    // the pairs' bias weights
+shared float pe[PM * 128];   // the pairs' exps over the chunk's positions
+shared vec4 sred[4 * R];     // the subgroups' maxima and sums, a row's G heads a vec4
 shared int prow[128];        // the chunk's rows in the ring, -1 - (step row) for the step's own, NONE past the rows
 
-// the workgroup's maximum (op 0) or sum (op 1) of v over its 128 threads, the G heads at once, every thread gets it
-vec4 wg_red(vec4 v, int op) {
-    const vec4 sv = op == 0 ? subgroupMax(v) : subgroupAdd(v);
-    if (subgroupElect()) sred[gl_SubgroupID] = sv;
+// the workgroup's maximum (op 0) or sum (op 1) of v over its 128 threads, each row's G heads at once, in place
+void wg_red(inout vec4 v[R], int op) {
+    for (int rr = 0; rr < R; rr++) {
+        const vec4 sv = op == 0 ? subgroupMax(v[rr]) : subgroupAdd(v[rr]);
+        if (subgroupElect()) sred[gl_SubgroupID * R + rr] = sv;
+    }
     barrier();
-    vec4 t = sred[0];
-    for (int n = 1; n < int(gl_NumSubgroups); n++) t = op == 0 ? max(t, sred[n]) : t + sred[n];
+    for (int rr = 0; rr < R; rr++) {
+        vec4 t = sred[rr];
+        for (int n = 1; n < int(gl_NumSubgroups); n++) t = op == 0 ? max(t, sred[n * R + rr]) : t + sred[n * R + rr];
+        v[rr] = t;
+    }
     barrier();
-    return t;
 }
 
 void main() {
-    const int kvh = int(gl_WorkGroupID.x), sb = int(gl_WorkGroupID.y), c = int(gl_WorkGroupID.z);
+    // the workgroup's first row sb (its R rows sb .. sb + R - 1)
+    const int kvh = int(gl_WorkGroupID.x), sb = int(gl_WorkGroupID.y) * R, c = int(gl_WorkGroupID.z);
     const int tid = int(gl_LocalInvocationID.x), hd = p.hd, ng = hd >> 5, nw = hd >> 3;
-    for (int e = tid; e < G * 128; e += 128) {
-        const int k = e / 128, d = e % 128;
-        qs[e] = d < hd ? q[p.q_off + sb * p.q_row + (kvh * G + k) * hd + d] : 0.0;
+    for (int e = tid; e < PM * 128; e += 128) {
+        const int pr = e / 128, d = e % 128, s = sb + pr / G, k = pr % G;
+        qs[e] = d < hd ? q[p.q_off + s * p.q_row + (kvh * G + k) * hd + d] : 0.0;
     }
-    for (int e = tid; e < G * 16; e += 128) {
-        const int k = e / 16, j = e % 16;
-        rs[e] = j < p.d_rel ? r[p.r_off + sb * p.r_row + (kvh * G + k) * p.d_rel + j] : 0.0;
+    for (int e = tid; e < PM * 16; e += 128) {
+        const int pr = e / 16, j = e % 16, s = sb + pr / G, k = pr % G;
+        rs[e] = j < p.d_rel ? r[p.r_off + s * p.r_row + (kvh * G + k) * p.d_rel + j] : 0.0;
     }
     barrier();
-    if (tid < G * 4 && (tid & 3) < ng) {   // a thread a (head, group of 32): its int8 query
+    if (tid < PM * 4 && (tid & 3) < ng) {   // a thread a (pair, group of 32): its int8 query
         const int k = tid >> 2, g = tid & 3, base = k * 128 + 32 * g;
         float am = 0.0;
         for (int d = 0; d < 32; d++) am = max(am, abs(qs[base + d]));
         const float inv = am > 0.0 ? 127.0 / am : 0.0;
-        int sum = 0;
+        int sum = 0, pk[8];
         for (int w = 0; w < 4; w++) {
             int e8 = 0, o8 = 0;
             for (int b = 0; b < 4; b++) {
@@ -98,30 +106,35 @@ void main() {
                 e8 |= (qe & 255) << (8 * b);
                 o8 |= (qo & 255) << (8 * b);
             }
-            qpk[k * 32 + 8 * g + 2 * w] = e8;
-            qpk[k * 32 + 8 * g + 2 * w + 1] = o8;
+            pk[2 * w] = e8;
+            pk[2 * w + 1] = o8;
         }
+        qpk[k * 8 + 2 * g] = ivec4(pk[0], pk[1], pk[2], pk[3]);
+        qpk[k * 8 + 2 * g + 1] = ivec4(pk[4], pk[5], pk[6], pk[7]);
         qsc[k * 4 + g] = am > 0.0 ? am / 127.0 : 0.0;
         qsm[k * 4 + g] = sum;
     }
-    const int q0 = p.pos_base + p.s0 + sb;
+    // the first row's position; with R > 1 there is no window, so t0 is 0 for every row
+    const int q0 = p.pos_base + p.s0 + sb, qlast = q0 + R - 1;
     const int t0 = p.window > 0 ? max(0, q0 - p.window + 1) : 0;
     // the weighted V's lanes: lane L of the workgroup the code word dg = L / 8 (dims 8 dg .. 8 dg + 7) over a
     // sub-chunk's positions 8 n + (L % 8); a cluster's 8 lanes are consecutive in their subgroup, so its adds
     // join the positions
     const int L = int(gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID), ps = L & 7, dg = L >> 3;
-    float acc[G * 8];
-    for (int n = 0; n < G * 8; n++) acc[n] = 0.0;
-    vec4 mr = vec4(NEG), lr = vec4(0.0);   // the heads' running maximum and sum over the sub-chunks so far
+    float acc[PM * 8];
+    for (int n = 0; n < PM * 8; n++) acc[n] = 0.0;
+    vec4 mr[R], lr[R];   // each row's heads' running maximum and sum over the sub-chunks so far
+    for (int rr = 0; rr < R; rr++) { mr[rr] = vec4(NEG); lr[rr] = vec4(0.0); }
     barrier();
 
     for (int u = 0; u < CH; u++) {
         // the sub-chunk's position of this thread, as chain_relattn_dec.comp counts them
         const int i = 128 * (CH * c + u) + tid, t = t0 + i;
-        vec4 sc = vec4(NEG);
-        if (t <= q0) {
-            float a[G];
-            for (int k = 0; k < G; k++) a[k] = 0.0;
+        vec4 sc[R];
+        for (int rr = 0; rr < R; rr++) sc[rr] = vec4(NEG);
+        if (t <= qlast) {
+            float a[PM];
+            for (int k = 0; k < PM; k++) a[k] = 0.0;
             if (t < p.pos_base) {
                 const int row = kvh * p.cap + t % p.cap;
                 prow[tid] = row;
@@ -133,16 +146,16 @@ void main() {
                     const int l1 = int(w.y & 0x0F0F0F0Fu), h1 = int((w.y >> 4) & 0x0F0F0F0Fu);
                     const int l2 = int(w.z & 0x0F0F0F0Fu), h2 = int((w.z >> 4) & 0x0F0F0F0Fu);
                     const int l3 = int(w.w & 0x0F0F0F0Fu), h3 = int((w.w >> 4) & 0x0F0F0F0Fu);
-                    for (int k = 0; k < G; k++) {
-                        const int qb = k * 32 + 8 * j;
-                        int s1 = dotPacked4x8EXT(l0, qpk[qb]);
-                        s1 = dotPacked4x8AccSatEXT(h0, qpk[qb + 1], s1);
-                        s1 = dotPacked4x8AccSatEXT(l1, qpk[qb + 2], s1);
-                        s1 = dotPacked4x8AccSatEXT(h1, qpk[qb + 3], s1);
-                        s1 = dotPacked4x8AccSatEXT(l2, qpk[qb + 4], s1);
-                        s1 = dotPacked4x8AccSatEXT(h2, qpk[qb + 5], s1);
-                        s1 = dotPacked4x8AccSatEXT(l3, qpk[qb + 6], s1);
-                        s1 = dotPacked4x8AccSatEXT(h3, qpk[qb + 7], s1);
+                    for (int k = 0; k < PM; k++) {
+                        const ivec4 qa = qpk[k * 8 + 2 * j], qc = qpk[k * 8 + 2 * j + 1];
+                        int s1 = dotPacked4x8EXT(l0, qa.x);
+                        s1 = dotPacked4x8AccSatEXT(h0, qa.y, s1);
+                        s1 = dotPacked4x8AccSatEXT(l1, qa.z, s1);
+                        s1 = dotPacked4x8AccSatEXT(h1, qa.w, s1);
+                        s1 = dotPacked4x8AccSatEXT(l2, qc.x, s1);
+                        s1 = dotPacked4x8AccSatEXT(h2, qc.y, s1);
+                        s1 = dotPacked4x8AccSatEXT(l3, qc.z, s1);
+                        s1 = dotPacked4x8AccSatEXT(h3, qc.w, s1);
                         a[k] += gs * qsc[k * 4 + j] * float(s1 - 8 * qsm[k * 4 + j]);
                     }
                 }
@@ -151,32 +164,42 @@ void main() {
                 prow[tid] = -1 - (t - p.pos_base);
                 for (int d = 0; d < hd; d++) {
                     const float kv = kvs[kb + d];
-                    for (int k = 0; k < G; k++) a[k] += qs[k * 128 + d] * kv;
+                    for (int k = 0; k < PM; k++) a[k] += qs[k * 128 + d] * kv;
                 }
             }
-            const int dist = q0 - t;
-            for (int k = 0; k < G; k++) {
-                float bias = 0.0;
-                if (dist < p.ext)
-                    for (int j = 0; j < p.d_rel; j++) bias += rs[k * 16 + j] * relp[p.relp_off + j * p.ext + dist];
-                sc[k] = tau[p.tau_off + sb] * (a[k] * p.scale + bias);
+            for (int rr = 0; rr < R; rr++) {
+                const int dist = q0 + rr - t;
+                if (dist < 0) continue;   // a later row's position: not this row's
+                const float ta = tau[p.tau_off + sb + rr];
+                for (int k = 0; k < G; k++) {
+                    const int pr = rr * G + k;
+                    float bias = 0.0;
+                    if (dist < p.ext)
+                        for (int j = 0; j < p.d_rel; j++) bias += rs[pr * 16 + j] * relp[p.relp_off + j * p.ext + dist];
+                    sc[rr][k] = ta * (a[pr] * p.scale + bias);
+                }
             }
         } else prow[tid] = NONE;
 
-        // the heads' maximum so far, the sub-chunk's exps against it, the earlier sums and V rescaled to it
-        const vec4 mn = max(mr, wg_red(sc, 0));
-        vec4 e = vec4(0.0);
-        for (int k = 0; k < G; k++) {
-            e[k] = sc[k] > NEG ? exp(sc[k] - mn[k]) : 0.0;
-            pe[k * 128 + tid] = e[k];
+        // each pair's maximum so far, the sub-chunk's exps against it, the earlier sums and V rescaled to it
+        vec4 mn[R], e[R], al[R];
+        for (int rr = 0; rr < R; rr++) mn[rr] = sc[rr];
+        wg_red(mn, 0);
+        for (int rr = 0; rr < R; rr++) {
+            mn[rr] = max(mr[rr], mn[rr]);
+            e[rr] = vec4(0.0);
+            for (int k = 0; k < G; k++) {
+                e[rr][k] = sc[rr][k] > NEG ? exp(sc[rr][k] - mn[rr][k]) : 0.0;
+                pe[(rr * G + k) * 128 + tid] = e[rr][k];
+            }
+            al[rr] = exp(mr[rr] - mn[rr]);   // 0 where nothing came before (mr NEG), 1 where the maximum held
         }
-        const vec4 al = exp(mr - mn);   // 0 where nothing came before (mr NEG), 1 where the maximum held
-        lr = lr * al + wg_red(e, 1);
-        mr = mn;
+        wg_red(e, 1);
+        for (int rr = 0; rr < R; rr++) { lr[rr] = lr[rr] * al[rr] + e[rr]; mr[rr] = mn[rr]; }
         barrier();
 
         if (dg < nw) {
-            for (int k = 0; k < G; k++) for (int n = 0; n < 8; n++) acc[k * 8 + n] *= al[k];
+            for (int rr = 0; rr < R; rr++) for (int k = 0; k < G; k++) for (int n = 0; n < 8; n++) acc[(rr * G + k) * 8 + n] *= al[rr][k];
             const int vsb4 = (p.KVH * p.cap * hd) >> 3;
             for (int n = 0; n < 16; n++) {
                 const int j = 8 * n + ps, row = prow[j];
@@ -196,7 +219,7 @@ void main() {
                     const int vb = p.vs_off + (-1 - row) * p.kv_row + kvh * hd + 8 * dg;
                     for (int n2 = 0; n2 < 8; n2++) v[n2] = kvs[vb + n2];
                 }
-                for (int k = 0; k < G; k++) {
+                for (int k = 0; k < PM; k++) {
                     const float wk = pe[k * 128 + j];
                     for (int n2 = 0; n2 < 8; n2++) acc[k * 8 + n2] += wk * v[n2];
                 }
@@ -205,17 +228,18 @@ void main() {
         barrier();   // the next sub-chunk writes prow and pe
     }
 
-    for (int n = 0; n < G * 8; n++) acc[n] = subgroupClusteredAdd(acc[n], 8);
+    for (int n = 0; n < PM * 8; n++) acc[n] = subgroupClusteredAdd(acc[n], 8);
     if (ps == 0 && dg < nw) {
-        for (int k = 0; k < G; k++) {
-            const int b = (((p.s0 + sb) * p.H + kvh * G + k) * p.nc + c) * (hd + 2);
+        for (int k = 0; k < PM; k++) {
+            const int b = (((p.s0 + sb + k / G) * p.H + kvh * G + k % G) * p.nc + c) * (hd + 2);
             for (int n = 0; n < 8; n++) o[b + 2 + 8 * dg + n] = acc[k * 8 + n];
         }
     }
-    if (tid < G) {
-        const int b = (((p.s0 + sb) * p.H + kvh * G + tid) * p.nc + c) * (hd + 2);
-        const bool any = t0 + 128 * CH * c <= q0;   // the block holds one of the row's positions
-        o[b] = any ? mr[tid] : NEG;
-        o[b + 1] = any ? lr[tid] : 0.0;
+    if (tid < PM) {
+        const int rr = tid / G, k = tid % G;
+        const int b = (((p.s0 + sb + rr) * p.H + kvh * G + k) * p.nc + c) * (hd + 2);
+        const bool any = t0 + 128 * CH * c <= q0 + rr;   // the block holds one of the row's positions
+        o[b] = any ? mr[rr][k] : NEG;
+        o[b + 1] = any ? lr[rr][k] : 0.0;
     }
 }

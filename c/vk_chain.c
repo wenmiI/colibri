@@ -3616,8 +3616,8 @@ static struct { VkShaderModule mod; VkPipeline pipe[2][4]; int tried, ptried[2][
 /* chain_relattn_dec.comp (vkc_relattn's split decode): a pipeline per (G, the ring's form) */
 static struct { VkShaderModule mod; VkPipeline pipe[4][4][8]; int tried, ptried[4][4][8]; } g_kdec[2];
 #define KDEC (g_kdec[g_kd])
-/* chain_relattn_dec4.comp (an int4 ring's one-row split decode on the integer dot product): a pipeline per G */
-static struct { VkShaderModule mod; VkPipeline pipe[4][5]; int tried, ptried[4][5], said; } g_kdec4[2];
+/* chain_relattn_dec4.comp (an int4 ring's split decode on the integer dot product): a pipeline per (G, CH, R) */
+static struct { VkShaderModule mod; VkPipeline pipe[4][5][4]; int tried, ptried[4][5][4], said; } g_kdec4[2];
 #define KDEC4 (g_kdec4[g_kd])
 #define KRT (g_kt[g_kd])
 #define RELATTN_TILE_SHARED ((4096 + 24 * 16 + 24 * 128 + 4 * 24) * 4)   /* the shader's shared arrays */
@@ -3789,7 +3789,8 @@ static void kx_shutdown(void) {
     memset(&KCOOP, 0, sizeof KCOOP);
     if (KDEC.mod) vkDestroyShaderModule(KC.dev, KDEC.mod, NULL);
     memset(&KDEC, 0, sizeof KDEC);
-    for (int g = 0; g < 4; g++) for (int k = 0; k < 5; k++) if (KDEC4.pipe[g][k]) vkDestroyPipeline(KC.dev, KDEC4.pipe[g][k], NULL);
+    for (int g = 0; g < 4; g++) for (int k = 0; k < 5; k++) for (int r = 0; r < 4; r++)
+        if (KDEC4.pipe[g][k][r]) vkDestroyPipeline(KC.dev, KDEC4.pipe[g][k][r], NULL);
     if (KDEC4.mod) vkDestroyShaderModule(KC.dev, KDEC4.mod, NULL);
     memset(&KDEC4, 0, sizeof KDEC4);
     if (KRT.q8mod) vkDestroyShaderModule(KC.dev, KRT.q8mod, NULL);
@@ -3897,9 +3898,11 @@ static VkPipeline kdec_pipe(int G, int kvf, int rm) {
     VkSpecializationInfo si = {3, me, sizeof v, v};
     return KDEC.pipe[G - 1][kvf][rm - 1] = make_pipe(KDEC.mod, &si);
 }
-/* COLI_VK_RELATTN_DEC4 (on; =0 off): an int4 ring's one-row decode (COLI_VK_KV4) on chain_relattn_dec4.comp, the
- * query in int8 against the packed codes with the integer dot product and the weighted V 8 dims a thread, before
- * chain_relattn_dec.comp. The primary device, where it has VK_KHR_shader_integer_dot_product (coli_vk_idot). */
+/* COLI_VK_RELATTN_DEC4 (on; =0 off): an int4 ring's decode (COLI_VK_KV4) on chain_relattn_dec4.comp, the query in
+ * int8 against the packed codes with the integer dot product and the weighted V 8 dims a thread, before
+ * chain_relattn_dec.comp: a row a workgroup, or a windowless layer's step of up to DEC4_MAX_R rows (a verify's) in
+ * one. The primary device, where it has VK_KHR_shader_integer_dot_product (coli_vk_idot). */
+#define DEC4_MAX_R 4
 static int g_relattn_dec4 = -1;
 int vkc_relattn_dec4(int on) {
     if (g_relattn_dec4 < 0) { const char *e = getenv("COLI_VK_RELATTN_DEC4"); g_relattn_dec4 = !(e && *e == '0'); }
@@ -3920,18 +3923,20 @@ static int dec4_ch(int nc, int kvh) {
         if (forced ? ch == forced : (long)kvh * ((nc + ch - 1) / ch) >= DEC4_MIN_WG || ch == 1) return ch;
     return 1;
 }
-static VkPipeline kdec4_pipe(int G, int ch) {
+/* R: the rows a workgroup (1, or a windowless layer's step rows up to DEC4_MAX_R) */
+static VkPipeline kdec4_pipe(int G, int ch, int R) {
     int ci = 0;
     while ((1 << ci) < ch && ci < 4) ci++;
-    if (G < 1 || G > 4 || (1 << ci) != ch || g_kd != 0 || coli_vk_idot() < 1 || !vkc_ready()) return VK_NULL_HANDLE;
-    if (KDEC4.pipe[G - 1][ci] || KDEC4.ptried[G - 1][ci]) return KDEC4.pipe[G - 1][ci];
-    KDEC4.ptried[G - 1][ci] = 1;
+    if (G < 1 || G > 4 || (1 << ci) != ch || R < 1 || R > DEC4_MAX_R || g_kd != 0 || coli_vk_idot() < 1 || !vkc_ready())
+        return VK_NULL_HANDLE;
+    if (KDEC4.pipe[G - 1][ci][R - 1] || KDEC4.ptried[G - 1][ci][R - 1]) return KDEC4.pipe[G - 1][ci][R - 1];
+    KDEC4.ptried[G - 1][ci][R - 1] = 1;
     if (!KDEC4.tried) { KDEC4.tried = 1; KDEC4.mod = load_module(KC.core.spv_path, "chain_relattn_dec4.spv"); }
     if (!KDEC4.mod) return VK_NULL_HANDLE;
-    int32_t v[2] = {G, ch};
-    VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
-    VkSpecializationInfo si = {2, me, sizeof v, v};
-    return KDEC4.pipe[G - 1][ci] = make_pipe(KDEC4.mod, &si);
+    int32_t v[3] = {G, ch, R};
+    VkSpecializationMapEntry me[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+    VkSpecializationInfo si = {3, me, sizeof v, v};
+    return KDEC4.pipe[G - 1][ci][R - 1] = make_pipe(KDEC4.mod, &si);
 }
 /* COLI_VK_RELATTN_COOP (on; =0 off): a prompt chunk's rows (64 or more) on chain_relattn_coop.comp, the matrix
  * units' f16 tiles (Q, K, V and P rounded to f16: mode 0's to that rounding, not its bits), before the tiles */
@@ -3986,14 +3991,16 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
             const int al = kvf >= 2 ? !p->k_off && !p->v_off && (kvf == 2 || p->hd % 32 == 0) : kvf == 1 ? p->k_off % 8 == 0 && p->v_off % 8 == 0 : p->k_off % 4 == 0;
             /* a layer without a window: every row of the step in one workgroup (a verify step's rows read the ring once) */
             const int multi = p->window <= 0 && p->S > 1;
-            /* an int4 ring's rows one a workgroup: chain_relattn_dec4.comp, where the device has the integer dot product */
+            /* an int4 ring's rows on chain_relattn_dec4.comp, where the device has the integer dot product: one a
+             * workgroup, or a windowless step's up to DEC4_MAX_R in one */
             const int ch4 = dec4_ch(nc, p->KVH);
-            VkPipeline d4 = kvf == 3 && !multi && G <= 4 && p->hd <= 128 && p->hd % 32 == 0 && p->d_rel <= 16 && al &&
-                            vkc_relattn_dec(-1) && vkc_relattn_dec4(-1) ? kdec4_pipe(G, ch4) : VK_NULL_HANDLE;
+            VkPipeline d4 = kvf == 3 && (!multi || p->S <= DEC4_MAX_R) && G <= 4 && p->hd <= 128 && p->hd % 32 == 0 &&
+                            p->d_rel <= 16 && al && vkc_relattn_dec(-1) && vkc_relattn_dec4(-1)
+                          ? kdec4_pipe(G, ch4, multi ? p->S : 1) : VK_NULL_HANDLE;
             if (d4 && !KDEC4.said) {
                 KDEC4.said = 1;
-                fprintf(stderr, "[VK] chain: an int4 ring's decode on the integer dot product (chain_relattn_dec4.comp; "
-                                "COLI_VK_RELATTN_DEC4=0 off)\n");
+                fprintf(stderr, "[VK] chain: an int4 ring's decode on the integer dot product, a verify's rows (up to %d) "
+                                "in one workgroup (chain_relattn_dec4.comp; COLI_VK_RELATTN_DEC4=0 off)\n", DEC4_MAX_R);
             }
             VkPipeline dp = d4 ? d4 : G <= 4 && p->hd <= 128 && p->hd % 16 == 0 && p->d_rel <= 16 && al && vkc_relattn_dec(-1)
                           ? kdec_pipe(G, kvf, multi ? p->S : 1) : VK_NULL_HANDLE;

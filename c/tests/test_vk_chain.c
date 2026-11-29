@@ -1030,9 +1030,10 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
             CHECK(oks && es4 < 0.25 && a1.relattn_dec > a0.relattn_dec, "relattn KV4 dec S %d pos %d hd %d: err %.2e (%s)",
                   S, pos_base, hd, es4, a1.relattn_dec > a0.relattn_dec ? "ran" : "did not run");
         }
-        /* chain_relattn_dec4.comp (the integer dot product, a one-row step) against chain_relattn_dec.comp on the same
-         * int4 ring: the int8 query's rounding apart, where the device has the integer dot product */
-        if (S == 1 && ncs >= 2 && H / KVH <= 4 && hd <= 128 && dr <= 16) {
+        /* chain_relattn_dec4.comp (the integer dot product: a row a workgroup, or a windowless step's up to 4 rows in
+         * one) against chain_relattn_dec.comp on the same int4 ring: the int8 query's rounding apart, where the device
+         * has the integer dot product */
+        if (S <= 4 && ncs >= 2 && H / KVH <= 4 && hd <= 128 && dr <= 16) {
             VkcBuf *pt = vkc_buf((size_t)S * H * ncs * (hd + 2) * 4, VKC_DEV);
             float *t5 = malloc(no * sizeof *t5);
             vkc_relattn_part(pt); const int wn = vkc_relattn_dec(1), w5 = vkc_relattn_dec4(0);
@@ -1045,12 +1046,12 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
             vkc_relattn_dec4(w5); vkc_relattn_dec(wn); vkc_relattn_part(NULL); vkc_free(pt);
             const double e5 = relerr((float *)vkc_ptr(ob), t5, no, 1e-3), e5r = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
             if (c1.relattn_dec4 > c0.relattn_dec4)
-                printf("  relattn KV4 dec4 pos %d hd %d: %.2e from chain_relattn_dec.comp's, %.2e from float32's reference\n",
-                       pos_base, hd, e5, e5r);
+                printf("  relattn KV4 dec4 S %d pos %d window %d hd %d: %.2e from chain_relattn_dec.comp's, %.2e from float32's "
+                       "reference\n", S, pos_base, window, hd, e5, e5r);
             if (c1.relattn_dec4 > c0.relattn_dec4)
-                CHECK(ok5 && e5 < 1e-2 && e5r < 0.25, "relattn KV4 dec4 S 1 pos %d window %d hd %d heads %d/%d: %.2e from "
-                      "chain_relattn_dec.comp's, %.2e from float32's reference", pos_base, window, hd, H, KVH, e5, e5r);
-            else printf("  relattn KV4 dec4 pos %d hd %d: not run (no integer dot product)\n", pos_base, hd);
+                CHECK(ok5 && e5 < 1e-2 && e5r < 0.25, "relattn KV4 dec4 S %d pos %d window %d hd %d heads %d/%d: %.2e from "
+                      "chain_relattn_dec.comp's, %.2e from float32's reference", S, pos_base, window, hd, H, KVH, e5, e5r);
+            else printf("  relattn KV4 dec4 S %d pos %d hd %d: not run (no integer dot product)\n", S, pos_base, hd);
             free(t5);
         }
         vkc_relattn_kv4(w4);
@@ -1144,6 +1145,8 @@ static void test_relattn_tiles(void) {
      * head (two blocks of rows), the largest head */
     test_relattn_h(1, 1500, 0, 1501, 128, 16, 1024, 1, 24, 8);
     test_relattn_h(3, 1500, 0, 1504, 128, 16, 1024, 1, 24, 8);     /* a verify step's rows in one workgroup (no window) */
+    test_relattn_h(2, 2900, 0, 2902, 128, 16, 1024, 1, 24, 8);     /* two and four of them, most positions past ext */
+    test_relattn_h(4, 2100, 0, 2104, 128, 16, 1024, 0, 24, 8);
     test_relattn_h(8, 700, 0, 712, 128, 16, 512, 0, 24, 8);        /* eight of them, no sink */
     test_relattn_h(4, 2000, 1024, 1024, 128, 16, 1024, 1, 24, 8);
     test_relattn_h(8, 700, 0, 708, 64, 8, 64, 0, 8, 2);
@@ -4757,6 +4760,9 @@ static void bench_relattn_dec(void) {
         const int nc = (int)((N + 127) / 128);
         VkcBuf *part = vkc_buf((size_t)8 * H * nc * (hd + 2) * 4, VKC_DEV);
         for (int mode = 0; mode < 3; mode++) {   /* 0 float16, 1 int8, 2 int4 */
+            /* COLI_BENCH_KV: one form only (float16, int8 or int4); float16 at S 4 and 1048576 positions reset the GPU */
+            const char *kf = getenv("COLI_BENCH_KV");
+            if (kf && *kf && strcmp(kf, mode == 2 ? "int4" : mode ? "int8" : "float16")) continue;
             const size_t rows = (size_t)KVH * cap, bytes = mode == 2 ? rows * (hd / 2 + hd / 8) : mode ? rows * (hd + 4) : rows * hd * 2;
             VkcBuf *kb = vkc_buf(bytes, VKC_DEV), *vb = vkc_buf(bytes, VKC_DEV);
             const char *fm = mode == 2 ? "int4" : mode ? "int8" : "float16";
@@ -4769,7 +4775,9 @@ static void bench_relattn_dec(void) {
                 VkcRelAttn p = {S, H, KVH, hd, (int)(N - S), (int)cap, 0, ext, dr, 0, H * hd, 0, H * hd, 0, 0, 0, S * kvd, kvd,
                                 0, H * dr, 0, 0, 1.f / sqrtf((float)hd), 1, 8};
                 for (int td = 0; td < 4; td++) {   /* mode 1, the tiles' SPLIT, chain_relattn_dec.comp, chain_relattn_dec4.comp */
-                    if (td == 3 && (mode != 2 || S != 1)) continue;   /* dec4: an int4 ring's one-row step */
+                    if (td == 3 && (mode != 2 || S > 4)) continue;   /* dec4: an int4 ring's step of up to 4 rows */
+                    /* COLI_BENCH_DEC_ONLY=1: chain_relattn_dec.comp and dec4 only (what the chain runs) */
+                    if (td < 2 && getenv("COLI_BENCH_DEC_ONLY") && *getenv("COLI_BENCH_DEC_ONLY") == '1') continue;
                     /* mode 1 past 65536 positions: a call takes seconds there, and 16 in one frame outran the
                      * kernel's job timeout (an RX 9060 XT reset at 262144 with S 8); it is only the old baseline */
                     if (td == 0 && N > 65536) { printf("  N %8ld S %d %-7s %-15s skipped (past 65536 positions)\n", N, S, fm, "mode 1"); continue; }
