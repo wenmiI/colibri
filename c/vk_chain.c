@@ -17,6 +17,7 @@
 #include "vk_alloc.h"
 #include "vk_load.h"
 #include "vk_pcache.h"
+#include "vk_wait.h"   /* a timed-out frame is not a lost device */
 #include "shaders/chain_qsa.h"
 #include <stdarg.h>
 #include <stdio.h>
@@ -572,7 +573,7 @@ int vkc_init(void) {
     if (KC.ready) return !KC.lost;
     if (!coli_vk_core_dev(g_kd, &KC.core)) return init_off("no device ready (not started, or lost)");
     KC.dev = (VkDevice)KC.core.device; KC.queue = (VkQueue)KC.core.queue;
-    /* 20 s tells a GPU that hangs. A software device (llvmpipe) generates a shader's code
+    /* 20 s, then on in steps of it while the driver has not lost the device (vk_wait.h). A software device (llvmpipe) generates a shader's code
      * at its first launch, inside the frame's wait, and caches it on disk: on a CI runner's
      * empty cache chain_moe's first frame took more than 20 s (4 s on a laptop), and the
      * device was given up for a compile. There a frame waits up to 5 minutes, and 15 in a
@@ -909,7 +910,7 @@ static int frame_wait(VkcFrame *f) {
     double t0 = vkc_now_ms();
     for (long spin = chain_spin_us(); spin > 0 && r == VK_NOT_READY && (vkc_now_ms() - t0) * 1000.0 < spin; )
         r = vkGetFenceStatus(KC.dev, f->fence);
-    if (r == VK_NOT_READY) r = vkWaitForFences(KC.dev, 1, &f->fence, VK_TRUE, KC.fence_ns);
+    if (r == VK_NOT_READY) r = coli_vk_fence_wait_patient(KC.dev, f->fence, KC.fence_ns, "a chain frame");
     KC.st.wait_ms += vkc_now_ms() - t0; KC.st.waits++;
     f->inflight = 0;
     if (r != VK_SUCCESS) { lose("fence wait", r); return 0; }

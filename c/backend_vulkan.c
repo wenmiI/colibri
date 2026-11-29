@@ -18,6 +18,7 @@
 #include "vk_load.h"
 #include "vk_memtype.h"
 #include "vk_pcache.h"
+#include "vk_wait.h"                /* a timed-out fence wait is not a lost device */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2850,8 +2851,8 @@ int coli_vk_tensor_import(ColiVkTensor **tensor, const void *weights, size_t all
  * then fall back to the blocking wait. The spinning thread is stalled on the
  * GPU result anyway. COLI_VK_SPIN_US=0 restores the pure blocking wait. */
 static long g_vk_spin_us = -1;
-/* The blocked wait's limit before the device counts as lost: 10 s tells a GPU that
- * hangs. A software device (llvmpipe) generates a shader's code at its first launch,
+/* The blocked wait's first limit: 10 s, then on in steps of it while the driver has not lost
+ * the device (vk_wait.h: a queue held up behind a frame's host part is not a hang). A software device (llvmpipe) generates a shader's code at its first launch,
  * inside the wait, and caches it on disk: on a CI runner's empty cache the block-format
  * GEMVs' first batch (qmatmul*_bd.spv) took longer than that, and the tier was given up
  * for a compile. There a wait runs up to 5 minutes, as the chain's frames do. */
@@ -2863,7 +2864,7 @@ static VkResult vk_fence_wait_us(VkDevice dev, VkFence f, long spin_us) {
             if (r != VK_NOT_READY) return r;   /* VK_SUCCESS or a real error */
         } while ((vk_now() - t0) * 1000.0 < (double)spin_us);
     }
-    return vkWaitForFences(dev, 1, &f, VK_TRUE, g_vk_software && dev == G.dev ? 300000000000ULL : 10000000000ULL);
+    return coli_vk_fence_wait_patient(dev, f, g_vk_software && dev == G.dev ? 300000000000ULL : 10000000000ULL, "a device wait");
 }
 static long vk_spin_us(void) {
     if (g_vk_spin_us < 0) {

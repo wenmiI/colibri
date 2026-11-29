@@ -154,11 +154,14 @@ static int ink2c_kv8_want(void) {
     return on;
 }
 /* COLI_KV_PLAN_SHARE: the share of the device's free memory the mirrors planned for the whole context may take
- * (0.5; above it, the start's horizon and the growth). A long context on a small card wants more of it: Inkling-2-Mini
- * at 524288 tokens in int8 takes 8.8 GiB of the 15 an RX 9060 XT has free, and the tier the rest. */
+ * (0.8; above it, the start's horizon and the growth). A long context on a small card wants most of it: Inkling-2-Mini
+ * at 524288 tokens in int8 takes 8.8 GiB of the 15 an RX 9060 XT has free, at 1048576 in int4 11.05 GiB, and the tier
+ * the rest, its host pool what the device leaves. At 0.5 the million-token plan kept no mirror past the start's horizon,
+ * and a bench that starts there (INK2_DECODE_BENCH) ran the global layers' attention on the CPU. 0.8 still leaves a
+ * fifth for the dense matrices and the experts the device holds. */
 static double ink2c_plan_share(void) {
     static double v = -1;
-    if (v < 0) { const char *e = getenv("COLI_KV_PLAN_SHARE"); v = e && atof(e) > 0 && atof(e) < 1 ? atof(e) : 0.5; }
+    if (v < 0) { const char *e = getenv("COLI_KV_PLAN_SHARE"); v = e && atof(e) > 0 && atof(e) < 1 ? atof(e) : 0.8; }
     return v;
 }
 /* COLI_VK_KV4=1: the K/V mirrors in int4 with a scale a group of 32 (vk_chain.h's KV4, kv8.h), before int8 and
@@ -183,7 +186,7 @@ static size_t ink2c_plan_bytes(const Model *m) {
      * ink2c_mirror claim more via vkt_give_back. */
     int t = ink_ctx_max() + 8;
     if (t > 16392) t = 16392;
-    /* planned (coli_kv_plan.h): the whole served context where its mirrors take at most half of the device's free
+    /* planned (coli_kv_plan.h): the whole served context where its mirrors take at most COLI_KV_PLAN_SHARE of the device's free
      * memory; then the host's cache is allocated at it too (g_ink_kv_plan_t, kv_alloc), so the mirrors are made
      * once and never again. Past that half, the start's horizon and the growth, as before. */
     if (coli_kv_plan()) {

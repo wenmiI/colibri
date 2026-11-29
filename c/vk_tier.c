@@ -3352,7 +3352,16 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     int have = coli_vk_mem_budget(&used, &bud);
     double heap_free = have ? (bud - used) * 1e9 : (double)coli_vk_device_local_bytes() * 0.8;
     T.uma = coli_vk_device_shares_ram();
-    double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", 1.0) * GiB;
+    /* The reserve: what the tier leaves free on the device for the prompt's chunks (which size themselves from what
+     * is free: half of it) and the driver's own. 3% of the device's memory, from 0.25 to 1 GiB; it was a flat 1 GiB.
+     * Inkling-2-Mini UD-Q4_K_XL on an RX 9060 XT (16 GB: 0.48 GiB): at 1048576 tokens 593 experts on the device
+     * against 489, 7.06 tok/s against 6.85; at 16K a 92.6 s prefill against 99.5 (chunks of 1024 rows, not 1536,
+     * but more experts on the device) and 36.0 tok/s against 34.7, the device's peak 16.26 GB of its 16.3 at 0.25
+     * and 0.5 alike. COLI_VK_TIER_RESERVE_GB sets it. */
+    double reserve_gb = (double)coli_vk_device_local_bytes() * 0.03 / GiB;
+    if (reserve_gb < 0.25) reserve_gb = 0.25;
+    if (reserve_gb > 1.0) reserve_gb = 1.0;
+    double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", reserve_gb) * GiB;
     double room = heap_free - reserve - (double)T.c.dense_bytes - (double)T.c.chain_bytes;
     double want;
     const char *cap = getenv("COLI_VK_TIER_GB");

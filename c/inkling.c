@@ -1615,6 +1615,11 @@ static const char *ink_xname(const Model *m, char *nm, size_t nmz, int layer, in
                   m->x2_names == 2 ? (k ? "w2_weight" : "w13_weight") : (k ? "down_proj" : "gate_up_proj"));
     return nm;
 }
+/* what the engine allocates once it runs, which the auto cap leaves (below) */
+static int ink_ctx_max(void);
+static int ink_kv_in_file(const Cfg *c, int i, int max_t);
+static size_t ink_kv_later(const Model *m);
+static size_t ink_ps_plan(void);
 static void model_init_range(Model *m, const char *snap, int cap, int bits,
                              int layer_begin, int layer_end,
                              int load_boundaries, int allocate_state,
@@ -1959,11 +1964,16 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
 #endif
     if (cap <= 0) {   /* auto: fit the LRU in available RAM, 20% + 4 GB headroom */
         double avail = avail_auto;
-        cap = avail > 0 ? (int)((avail*0.80 - 4e9) / ((double)slotb * (nsp ? nsp : 1))) : 16;
+        /* less what the engine allocates once it runs, which the cache sized from the same RAM would
+         * take again: the K/V a context keeps in RAM (all of it on a CPU-only run: Inkling-2-Mini's eight
+         * global layers at 131072 tokens are 8.6 GB) and the prefix store's budget (a quarter of the RAM
+         * free, up to 4 GiB). The tier's host pool leaves both too (ram_later). */
+        const double later = (double)ink_kv_later(m) + (double)ink_ps_plan();
+        cap = avail > 0 ? (int)((avail*0.80 - 4e9 - later) / ((double)slotb * (nsp ? nsp : 1))) : 16;
         if (cap < 4) cap = 4;
         if (cap > c->n_experts) cap = c->n_experts;
-        fprintf(stderr, "[cap auto] %d experts/layer (%.1f GB cache budget)\n",
-                cap, (double)cap*slotb*nsp/1e9);
+        fprintf(stderr, "[cap auto] %d experts/layer (%.1f GB cache budget; %.1f GB left for the KV and state the engine allocates later)\n",
+                cap, (double)cap*slotb*nsp/1e9, later / 1e9);
 #ifdef COLI_VULKAN
         if (g_ink_dho)
             fprintf(stderr, "[cap auto] dense weights on the device only: RAM measured after %.3f GB of host copies "
@@ -2444,6 +2454,17 @@ static int usage_save(Model *m, const char *snap) {
 static inline int kv_ring_rows(const Cfg *c, int li, int max_t) {
     return (c->local[li] && c->window > 0 && c->window < max_t) ? c->window : max_t;
 }
+/* The KV a serve allocates once it runs (every slot at the whole context; kv_alloc's
+ * rows), which the tier's host pool must leave in RAM (not the layers in COLI_KV_FILE's file),
+ * and which the auto cap leaves too (model_init_range). */
+static size_t ink_kv_later(const Model *m) {
+    const Cfg *c = &m->c;
+    int t = ink_ctx_max() + 8;
+    size_t b = 0;
+    for (int i = 0; i < c->n_state; i++)   /* the loop's later passes keep their own (Inkling-2-Mini) */
+        if (!ink_kv_in_file(c, i, t)) b += 2 * (size_t)L_KV(c, i) * (size_t)kv_ring_rows(c, i, t) * (size_t)L_HD(c, i) * sizeof(float);
+    return b * (size_t)(g_ink_mux_slots > 1 ? g_ink_mux_slots : 1);
+}
 
 /* A short convolution over S rows: in a multiplexed step each row is the next input
  * of its own conversation's bank (sconv_apply over that one row), else the rows are a
@@ -2896,17 +2917,6 @@ static int  ink_vk_load(void *ctx, int layer, int e, VktExpertSrc *src, void **h
 static void ink_vk_unhold(void *ctx, void *h);
 static int  ink_vk_load_batch(void *ctx, int layer, const int *e, int n, VktExpertSrc *srcs, void **h);
 static int ink_kv_in_file(const Cfg *c, int i, int max_t);   /* COLI_KV_FILE, before kv_alloc */
-/* The KV a serve allocates once it runs (every slot at the whole context; kv_alloc's
- * rows), which the tier's host pool must leave in RAM (not the layers in COLI_KV_FILE's file). */
-static int ink_ctx_max(void);
-static size_t ink_kv_later(const Model *m) {
-    const Cfg *c = &m->c;
-    int t = ink_ctx_max() + 8;
-    size_t b = 0;
-    for (int i = 0; i < c->n_state; i++)   /* the loop's later passes keep their own (Inkling-2-Mini) */
-        if (!ink_kv_in_file(c, i, t)) b += 2 * (size_t)L_KV(c, i) * (size_t)kv_ring_rows(c, i, t) * (size_t)L_HD(c, i) * sizeof(float);
-    return b * (size_t)(g_ink_mux_slots > 1 ? g_ink_mux_slots : 1);
-}
 static size_t ink_ps_plan(void);   /* the prefix store's budget (prefix_store.h), planned with the RAM */
 /* The warm start on the tier XT names: the hottest experts of the history first (vkt_plan),
  * read from disk in parallel, each handed over and released. */

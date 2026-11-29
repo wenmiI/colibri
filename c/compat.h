@@ -1053,8 +1053,11 @@ static inline double compat_mem_available_gb(void){
  * after one run, one pass gave back 3.5 GB, 0.3 of it other processes' pages into zram swap. compat_mem_reclaim does that before an engine sizes anything from free RAM (the
  * tier's host pool, the expert cache): it maps what MemAvailable counts less 1 GiB (MemFree would stop short
  * where the page cache is large, and leave the driver's pages held), writes it and unmaps it, so the kernel's
- * free pages come near its reserve and its caches give their pages back. Once a process: a second pass, a few
- * seconds on, found under 0.25 GB and dipped MemAvailable to 1.3 GB again. The pages are written in a child
+ * free pages come near its reserve and its caches give their pages back. Once in each file that calls it (the
+ * flag is this inline's own static, a copy a translation unit): once before Inkling's auto cap, once before the
+ * tier's host pool. That is what it should be: loading the model between the two reads the GGUF and refills
+ * ZFS's ARC, and the second pass of a 1048576-token run got 3.2 GB back, enough for the pool to hold every
+ * expert the device left. The pages are written in a child
  * process, so that the engine's peak resident set (ru_maxrss, the "RSS" its stats print) is its own; without
  * fork, here. Linux only; not under a container's memory limit (the touch would meet the container's OOM
  * killer); skipped where MemAvailable is under 4 GiB; COLI_MEM_RECLAIM=0 off. Returns the GB MemAvailable rose by. */
