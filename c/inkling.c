@@ -4781,18 +4781,23 @@ static int ink_ps_take(Model *m, const int *ids, int np, int held) {
     coli_ps_hit_free(&h);
     return P;
 }
-/* where a prompt read from `from` keeps checkpoints (coli_ps_marks): where its messages start */
+/* where a prompt read from `from` keeps checkpoints (coli_ps_marks_sys): where its messages start */
 static int ink_ps_marks(const Tok *T, const int *ids, int np, int from, int *marks) {
-    static int opens[4], nopen = -1;
+    static int opens[4], nopen = -1, sys = -1;
     if (nopen < 0) {
         static const char *names[] = {"<|message_system|>", "<|message_user|>", "<|message_model|>", "<|message_tool|>"};
         nopen = 0;
         for (size_t o = 0; o < sizeof names / sizeof *names; o++)
             for (int k = 0; k < T->nsp; k++)
-                if (T->sp[k].len == (int)strlen(names[o]) && !memcmp(T->sp[k].str, names[o], (size_t)T->sp[k].len)) { opens[nopen++] = T->sp[k].id; break; }
+                if (T->sp[k].len == (int)strlen(names[o]) && !memcmp(T->sp[k].str, names[o], (size_t)T->sp[k].len)) {
+                    if (o == 0) sys = T->sp[k].id;
+                    opens[nopen++] = T->sp[k].id;
+                    break;
+                }
     }
     if (!nopen || !ink_ps_on()) return 0;
-    return coli_ps_marks(ids, np, from, g_ink_ps.B, opens, nopen, marks);
+    /* the tools are declared in a system message of their own before the system prompt's */
+    return coli_ps_marks_sys(ids, np, from, g_ink_ps.B, opens, nopen, sys, marks);
 }
 
 static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out, float **logit_out,

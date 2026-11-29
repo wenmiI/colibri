@@ -462,7 +462,10 @@ static inline void coli_ps_init_env(ColiPrefixStore *s, int off, double avail_mb
  * question just before it is still a start), the first such past `from` (after a new conversation's system prompt, where the next
  * one on the same prompt parts from it) and the last but the reply's (where the last message
  * starts: a retry, an edited or a returning turn parts there), each at least a block on. */
-static inline int coli_ps_marks_ex(const int *ids, int np, int from, int B, const int *toks, int ntok, int shift, int *marks) {
+#ifndef COLI_PS_TIER_MIN
+#define COLI_PS_TIER_MIN 32   /* the system text from a tier's start to the conversation's, at least (coli_ps_marks_sys) */
+#endif
+static inline int coli_ps_marks_at(const int *ids, int np, int from, int B, const int *toks, int ntok, int shift, int sys, int *marks) {
     int first = -1, last = -1, prev = -1, top = -1;
     for (int p = from + 1; p < np; p++) {   /* the prompt's last message start */
         int open = 0;
@@ -478,13 +481,35 @@ static inline int coli_ps_marks_ex(const int *ids, int np, int from, int B, cons
         prev = p;
     }
     last = prev;
+    if (sys >= 0 && shift == 0) {   /* the deepest tier start of the opening run of system messages */
+        int conv = np, tier = -1;
+        for (int p = 1; p < np && conv == np; p++)
+            for (int k = 0; k < ntok; k++)
+                if (ids[p] == toks[k]) { if (toks[k] != sys) conv = p; break; }
+        for (int p = from + 1; p < conv; p++)
+            if (ids[p] == sys && p - from >= B && conv - p >= COLI_PS_TIER_MIN) tier = p;
+        if (tier > first) first = tier;
+    }
     int n = 0;
     if (first > 0) marks[n++] = first;
     if (last > 0 && last - (first > 0 ? first : from) >= B) marks[n++] = last;
     return n;
 }
+static inline int coli_ps_marks_ex(const int *ids, int np, int from, int B, const int *toks, int ntok, int shift, int *marks) {
+    return coli_ps_marks_at(ids, np, from, B, toks, ntok, shift, -1, marks);
+}
 static inline int coli_ps_marks(const int *ids, int np, int from, int B, const int *opens, int nopen, int *marks) {
     return coli_ps_marks_ex(ids, np, from, B, opens, nopen, 0, marks);
+}
+/* The same for a template that opens with a run of system messages, its tools declared in one of
+ * their own before the system prompt's (Inkling's): the first mark is the deepest system message
+ * start in that run a block past `from` with COLI_PS_TIER_MIN tokens of system text after it, not
+ * the first start (the tools' end). A system prompt sent as one message a tier (Hermes's stable
+ * scaffold, its project context, then the part a new day or a memory write changes) keeps its
+ * checkpoint where the next session's parts from it; a short last one (the template's effort line)
+ * is no tier. Sent as one message, the mark stays where it was. */
+static inline int coli_ps_marks_sys(const int *ids, int np, int from, int B, const int *opens, int nopen, int sys, int *marks) {
+    return coli_ps_marks_at(ids, np, from, B, opens, nopen, 0, sys, marks);
 }
 
 static inline void coli_ps_report(const ColiPrefixStore *s) {

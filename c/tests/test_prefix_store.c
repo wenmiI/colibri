@@ -217,6 +217,26 @@ int main(void) {
     nk = coli_ps_marks(Y, ny, 0, B, opens, 2, mk_);
     check(nk == 1 && mk_[0] == 40, "marks: a short last question's start, not the reply's opening");
 
+    /* a run of system messages (the tools', then the system prompt a tier a message, then a short
+     * effort line): the first mark is the last tier's start, where the next session parts */
+    int Z[400]; int nz = 0, zs = 3, zo[3] = {3, 1, 7};
+    Z[nz++] = zs; for (int i = 0; i < 39; i++) Z[nz++] = 100 + i;      /* the tools at 0 */
+    Z[nz++] = zs; for (int i = 0; i < 39; i++) Z[nz++] = 150 + i;      /* the stable tier at 40 */
+    Z[nz++] = zs; for (int i = 0; i < 39; i++) Z[nz++] = 200 + i;      /* the volatile tier at 80 */
+    Z[nz++] = zs; for (int i = 0; i < 4; i++) Z[nz++] = 250 + i;       /* the effort line at 120 */
+    Z[nz++] = 1; for (int i = 0; i < 30; i++) Z[nz++] = 300 + i;        /* the question at 125 */
+    Z[nz++] = 7; Z[nz++] = 500;                                         /* the reply's opening at 156 */
+    nk = coli_ps_marks(Z, nz, 0, B, zo, 3, mk_);
+    check(nk == 2 && mk_[0] == 40 && mk_[1] == 125, "marks without a tier: the tools' end and the question's start");
+    nk = coli_ps_marks_sys(Z, nz, 0, B, zo, 3, zs, mk_);
+    check(nk == 2 && mk_[0] == 80 && mk_[1] == 125, "marks_sys: the last tier's start (not the effort line's) and the question's");
+    nk = coli_ps_marks_sys(Z, nz, 40, B, zo, 3, zs, mk_);
+    check(nk == 2 && mk_[0] == 80 && mk_[1] == 125, "marks_sys from the tools' end: the same");
+    nk = coli_ps_marks_sys(Z, nz, 80, B, zo, 3, zs, mk_);
+    check(nk == 1 && mk_[0] == 120, "marks_sys from the last tier: the effort line's start a block on, the question too close to it");
+    nk = coli_ps_marks_sys(Z, nz, 130, B, zo, 3, zs, mk_);
+    check(nk == 0, "marks_sys past the system run: as coli_ps_marks");
+
     /* a message's end marks the next one's start (XTML: the token after <|end_of_msg|>) */
     int X[400]; int nx = 0, eom = 9;
     for (int i = 0; i < 40; i++) X[nx++] = 100 + i;   /* the system message, ended at 40 */
