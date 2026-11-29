@@ -1045,11 +1045,12 @@ static inline double compat_mem_available_gb(void){
     return avail;
 }
 
-/* The RAM the kernel holds and gives back only under pressure, which MemAvailable does not count: after a
- * GPU run, an exited engine's driver pages. On a 32 GB Linux machine with an RX 9060 XT, after two runs of
- * Inkling-2 with the tier's host pool, MemAvailable read 15.1 GB, and touching the free memory once made it
- * 22.8; one pass after one run gave back 3.5 GB, 0.3 of it other processes' pages into zram swap, the rest in
- * no counter of /proc/meminfo. compat_mem_reclaim does that before an engine sizes anything from free RAM (the
+/* The RAM the kernel holds and gives back only under pressure, which MemAvailable does not count: ZFS's ARC
+ * above all (its cache of what was read, a model's file among it, is in no counter MemAvailable adds up), and
+ * the caches drivers keep. On a 32 GB machine with its root and its models on ZFS (zfs_arc_max 4 GiB), reading
+ * 5 GB of a GGUF took MemAvailable from 23.9 to 21.1 GB as the ARC grew from 1.2 to 4.1 GB, and one pass gave
+ * back 2.5 GB (the ARC to 2.6); after two runs of Inkling-2, one pass took MemAvailable from 15.1 to 22.8 GB;
+ * after one run, one pass gave back 3.5 GB, 0.3 of it other processes' pages into zram swap. compat_mem_reclaim does that before an engine sizes anything from free RAM (the
  * tier's host pool, the expert cache): it maps what MemAvailable counts less 1 GiB (MemFree would stop short
  * where the page cache is large, and leave the driver's pages held), writes it and unmaps it, so the kernel's
  * free pages come near its reserve and its caches give their pages back. Once a process: a second pass, a few

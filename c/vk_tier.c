@@ -3029,7 +3029,7 @@ static void host_init(long long all) {
     long long left = all - T.dmax[0] - T.dmax[1];
     if (left <= 0) return;
     const double GiB = 1073741824.0;
-    /* the RAM the kernel holds unseen (a GPU driver's pages after an earlier run) back first: the pool is sized from
+    /* the RAM the kernel holds unseen (ZFS's ARC, the caches drivers keep) back first: the pool is sized from
      * MemAvailable, which does not count it (compat_mem_reclaim; COLI_MEM_RECLAIM=0 off) */
     if (!(g && *g)) {
         const double back = compat_mem_reclaim();
