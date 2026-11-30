@@ -712,7 +712,7 @@ static int ink2mc_save(Model *m, int pb, int n) {
     VkcRegion rg[VKC_DMOE_ROWS * 64];
     for (int v = 0; v < ch->NS && ok; v++) {
         const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
-        if (cap >= m->max_t) continue;
+        if (kv_ring_rows(c, v, m->max_t) >= m->max_t) continue;   /* the host's whole cache, no ring (the mirror's cap is its own) */
         if (n * KV * 2 > VKC_DMOE_ROWS * 64) return 0;
         int nr = 0, k = 0;
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, k++) {
@@ -735,7 +735,7 @@ static int ink2mc_rollback(Model *m, int t, int n, int a) {
     VkcRegion rg[VKC_DMOE_ROWS * 64];
     for (int v = 0; v < ch->NS && ok; v++) {
         const int cap = ch->cap[v], KV = L_KV(c, v), hd = L_HD(c, v);
-        if (cap >= m->max_t) continue;
+        if (kv_ring_rows(c, v, m->max_t) >= m->max_t) continue;   /* the host's whole cache, no ring (the mirror's cap is its own) */
         int nr = 0, k = 0;
         for (int r = 0; r < n; r++) for (int h = 0; h < KV; h++, k++) {
             if (r <= a) continue;

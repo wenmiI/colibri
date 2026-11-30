@@ -369,10 +369,30 @@ void vkc_free(VkcBuf *b) {   /* on the device that made it, whichever is current
     vkc_free_here(b);
     g_kd = was;
 }
+/* A buffer the open frame reads or writes, given up: released when that frame comes back (frame_reclaim), not now.
+ * vkc_free submits the open frame first, under its caller: a grouped GEMM's item table grown mid-frame (an
+ * Inkling-2 layer on the floats' GEMMs after layers on the wider item, whose table is smaller) left the layer's
+ * next op with no frame, and the chain stopped there with no error. */
+static VkcFrame *open_frame(void);
+static int frame_keep(VkcFrame *f, VkcBuf *b) {
+    if (f->ntmp == f->ctmp) {
+        int c = f->ctmp ? 2 * f->ctmp : 8;
+        VkcBuf **t = realloc(f->tmp, (size_t)c * sizeof *t);
+        if (!t) return 0;
+        f->tmp = t; f->ctmp = c;
+    }
+    f->tmp[f->ntmp++] = b;
+    return 1;
+}
+static void vkc_retire(VkcBuf *b) {
+    VkcFrame *f = open_frame();
+    if (f && KC.dev && !KC.lost && b->d == g_kd && b->last_frame == f->serial && frame_keep(f, b)) return;
+    vkc_free(b);
+}
 int vkc_reserve(VkcBuf **b, size_t bytes, int kind) {
     if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
     size_t want = bytes;
-    if (*b) { want = (*b)->bytes + (*b)->bytes / 2; if (want < bytes) want = bytes; vkc_free(*b); }
+    if (*b) { want = (*b)->bytes + (*b)->bytes / 2; if (want < bytes) want = bytes; vkc_retire(*b); }
     *b = vkc_buf(want, kind);
     return *b != NULL;
 }

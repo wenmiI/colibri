@@ -3174,6 +3174,39 @@ static int gb_cmp_heat(const void *a, const void *b) {
     return h[0] < k[0] ? -1 : h[0] > k[0] ? 1 : (h[1] < k[1] ? -1 : h[1] > k[1]);
 }
 #endif
+#ifndef VKT_NO_GIVE_BACK
+/* An expert out of the tier into a host pool place now: the engine's bytes (load) copied for the uploader as
+ * vkt_note's are, the uploader's queue waited for when full. 0 when it cannot go (no place, no bytes, no memory). */
+static int queue_host(int layer, int eid) {
+    VSlot *v = slot(layer, eid);
+    if (v->state != VS_NONE || kind_of(layer) || T.dres[2] + T.dque[2] >= T.dmax[2] || !T.c.load) return 0;
+    const __typeof__(T.form[0]) *fm = &T.form[form_of(layer)];
+    VktExpertSrc src; void *h = NULL;
+    if (!T.c.load(T.c.load_ctx, layer, eid, &src, &h)) return 0;
+    uint8_t *buf = src.g && src.u && src.d && !(fm->gu_scales && (!src.gs || !src.us || !src.ds)) ? malloc(fm->stage_bytes) : NULL;
+    if (buf) {
+        uint8_t *p = buf;
+        memcpy(p, src.g, fm->gu_codes); p += fm->gu_codes;
+        memcpy(p, src.u, fm->gu_codes); p += fm->gu_codes;
+        memcpy(p, src.d, fm->d_codes);  p += fm->d_codes;
+        if (fm->gu_scales) { memcpy(p, src.gs, fm->gu_scales); p += fm->gu_scales; memcpy(p, src.us, fm->gu_scales); p += fm->gu_scales; }
+        if (fm->d_scales) memcpy(p, src.ds, fm->d_scales);
+    }
+    if (T.c.release) T.c.release(T.c.load_ctx, h);
+    if (!buf) return 0;
+    pthread_mutex_lock(&T.mx);
+    while (T.qn >= VKT_QCAP && T.th_on && !T.stop) pthread_cond_wait(&T.cv_done, &T.mx);
+    const int room = T.qn < VKT_QCAP;
+    pthread_mutex_unlock(&T.mx);
+    if (!room) { free(buf); return 0; }
+    v->state = VS_QUEUED; set_place(v, 2); T.queued++; T.dque[2]++;
+    pthread_mutex_lock(&T.mx);
+    T.q[(T.qh + T.qn) % VKT_QCAP] = (VQ){layer, eid, 2, buf, NULL}; T.qn++;
+    pthread_cond_signal(&T.cv);
+    pthread_mutex_unlock(&T.mx);
+    return 1;
+}
+#endif
 size_t vkt_give_back(size_t bytes) {
 #ifdef VKT_NO_GIVE_BACK
     (void)bytes; return 0;
@@ -3206,7 +3239,7 @@ size_t vkt_give_back(size_t bytes) {
     qsort(hp, (size_t)nb, 2 * sizeof *hp, gb_cmp_heat);
     uint64_t got = 0;
     for (int q = 0; q < nb && got < bytes; q++) { const int k = (int)hp[2 * q + 1]; if (bb[k]) { pick[k] = 1; got += bb[k]; } }
-    int moved = 0, out = 0;
+    int moved = 0, out = 0, *outs = malloc((size_t)n * sizeof *outs);   /* the experts out of the tier */
     for (size_t i = 0; i < n && got; i++) {
         VSlot *v = &T.s[i];
         if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex || v->host || kind_of((int)(i / T.c.experts))) continue;
@@ -3230,7 +3263,9 @@ size_t vkt_give_back(size_t bytes) {
                 T.evict = g; T.cevict = nc;
             }
             v->state = VS_EVICT; T.resident--; T.dres[0]--;
-            T.evict[T.nevict++] = (int)i; out++;
+            T.evict[T.nevict++] = (int)i;
+            if (outs) outs[out] = (int)i;
+            out++;
         }
         T.evictions++;
         note_change((int)i);
@@ -3239,6 +3274,21 @@ size_t vkt_give_back(size_t bytes) {
     free(hp);
     const int drop = T.dmax[0] - (T.dres[0] + T.dque[0]);
     if (drop > 0) { T.dmax[0] -= drop; T.max_resident -= drop; T.gb_owed += drop; }
+    /* the experts out of the tier get places in the host pool where the RAM holds them (less 4 GiB for the system, as
+     * the pool's own sizing leaves): out of it the CPU computed them from the engine's cache. RX 9060 XT, Inkling-2-Mini
+     * at --ctx 1048576, 512 MiB given back for a prompt chunk's rows: 55 experts out, a 15310-token prompt 11 -> 27.6 s,
+     * 200 of their reads from disk. They come to their places as the routes ask for them, read over PCIe as the pool's
+     * others are; the places stay the pool's. */
+    int pooled = 0;
+    if (out > 0 && T.dmax[2] > 0 && !T.d2) {
+        const double room = (double)(T.h_exact ? T.h_bytes : T.exp_bytes), spare = (double)mem_available() - 4.0 * 1073741824.0;
+        pooled = spare > 0 ? (int)(spare / room) : 0;
+        if (pooled > out) pooled = out;
+        if (pooled > 0) {
+            T.dmax[2] += pooled; T.max_resident += pooled; T.h_budget += (size_t)((double)pooled * room) + (T.h_exact ? T.h_max : 0);
+            coli_vk_tier_pool_limit_dev(2, T.h_budget);
+        }
+    }
     pthread_mutex_lock(&T.mx); T.evict_pending = T.nevict + T.ndfree; pthread_mutex_unlock(&T.mx);
     quiesce();   /* nothing in flight: the device copies freed, the changes published */
     ColiVkPoolStats st; coli_vk_pool_stats(1, &st);
@@ -3249,6 +3299,11 @@ size_t vkt_give_back(size_t bytes) {
     if (now) { coli_vk_tier_pool_blocks(now, nb); for (int k = 0; k < nb; k++) if (pick[k]) { if (!now[k]) gave += bb[k]; else stay += left[k]; } }
     else for (int k = 0; k < nb; k++) stay += left[k];
     free(now); free(pick); free(bb); free(left);
+    /* the ones out of the tier into the host pool's places made for them, now: left to the routes they waited for a
+     * promotion the CPU's steps never asked (a 122K-token prompt with 115 of them on the CPU: 420 s against 190) */
+    int queued = 0;
+    for (int k = 0; k < pooled && outs; k++) queued += queue_host((int)(outs[k] / T.c.experts), (int)(outs[k] % T.c.experts));
+    free(outs);
     /* A picked block that did not empty (the streaming slots are in it: the pool's, and in no
      * expert's place) is still the tier's. Its bytes go back under the limit and its experts'
      * places back to the tier; they are neither given nor owed. Before, the limit kept the cut
@@ -3265,9 +3320,9 @@ size_t vkt_give_back(size_t bytes) {
     T.gb_owed_bytes += (size_t)gave;
     coli_vk_pool_stats(1, &st);
     char hb[32], hc[32];
-    fprintf(stderr, VKT_TAG " tier %s: %s of device memory back for the dense chain (%d experts to the host pool, %d out of the tier; "
-            "the tier's pool now %s in %d blocks)\n", T.engine, human((double)gave, hb, sizeof hb), moved, out,
-            human((double)st.total, hc, sizeof hc), st.blocks);
+    fprintf(stderr, VKT_TAG " tier %s: %s of device memory back for the dense chain (%d experts to the host pool, %d out of the tier, "
+            "%d of them to places made in the host pool; the tier's pool now %s in %d blocks)\n", T.engine, human((double)gave, hb, sizeof hb),
+            moved, out, queued, human((double)st.total, hc, sizeof hc), st.blocks);
     return (size_t)gave;
 #endif
 }

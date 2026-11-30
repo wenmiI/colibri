@@ -2864,6 +2864,7 @@ static void ink_vk_ram_given(void *ctx, size_t bytes) {
  * them room), from the geometry: int8 1 byte, int4-g64 0.5625, f32 4, bf16 2. */
 static size_t inkc_fit_later(const Model *m);   /* inkling_chain.h */
 static size_t ink2c_plan_bytes(const Model *m);   /* inkling2_chain.h */
+static int ink2c_kv_start(void);                 /* inkling2_chain.h */
 static size_t ink_vk_dense_bytes_mats(const Model *m);
 /* plus Inkling-2's chain's own buffers when it is planned (g_ink2c_want) */
 static size_t ink_vk_dense_bytes(const Model *m) {
@@ -3050,9 +3051,10 @@ static void ink_vk_tier_start(Model *m) {
         ink2_host_pool_default(c, 1);
         if (g_ink2c_want)
             fprintf(stderr, "[VK] inkling2 chain: %.2f GiB left beside the tier (the dense matrices %.2f, the chain's own "
-                            "buffers %.2f: K/V mirrors of %d state layers at %d tokens, CTX_MAX)\n",
+                            "buffers %.2f: K/V mirrors of %d state layers at %d of the %d tokens of CTX_MAX, grown as needed)\n",
                     ink_vk_dense_bytes(m) / 1073741824.0, ink_vk_dense_bytes_mats(m) / 1073741824.0,
-                    ink2c_plan_bytes(m) / 1073741824.0, c->n_state, ink_ctx_max());
+                    ink2c_plan_bytes(m) / 1073741824.0, c->n_state,
+                    ink2c_kv_start() > 0 && ink2c_kv_start() < ink_ctx_max() ? ink2c_kv_start() : ink_ctx_max(), ink_ctx_max());
         VktConfig vc = {.engine = "inkling", .layers = c->n_layers, .experts = c->n_experts,
                         .hidden = c->hidden, .inter = c->moe_inter, .topk = c->topk,
                         .gate_up = f, .down = fd, .layer_gate_up = lgu, .layer_down = ldn,
@@ -4881,7 +4883,9 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
         int want = np + q->max_tok + 8;
         if (g_ink_kv_plan_t > want) {
             double b = 0;
-            for (int i = 0; i < m->c.n_state; i++) b += 2.0 * L_KV(&m->c, i) * L_HD(&m->c, i) * 4.0 * kv_ring_rows(&m->c, i, g_ink_kv_plan_t);
+            /* the layers in COLI_KV_FILE's file take no RAM until written: pages the kernel keeps or writes out */
+            for (int i = 0; i < m->c.n_state; i++)
+                if (!ink_kv_in_file(&m->c, i, g_ink_kv_plan_t)) b += 2.0 * L_KV(&m->c, i) * L_HD(&m->c, i) * 4.0 * kv_ring_rows(&m->c, i, g_ink_kv_plan_t);
             if (coli_kv_plan_host(b * (g_ink_mux_slots > 1 ? g_ink_mux_slots : 1), compat_mem_available_gb() * 1e9)) want = g_ink_kv_plan_t;
         }
         kv_alloc(m, want);
