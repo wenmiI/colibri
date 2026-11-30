@@ -70,6 +70,11 @@ typedef struct {
     int rows;                                  /* scratch capacity in rows */
     int max_t; float **hostK;                  /* the host cache the mirrors copy (COLI_INK2_KV_START=0) */
     int dt;                                    /* the positions a global layer's mirror holds (ink2c_mirror), 0 none yet */
+    /* past COLI_INK2_KV_DEVICE positions a global layer's mirror is a ring of its newest dt, the older ones in the host's
+     * cold store (int4, the mirror's form, a head's positions in a run: codes, then scales) and streamed to the device
+     * a slice at a time (cold_k, cold_v: cold_rows positions) for vkc_relattn_cold, merged by their log-sum-exps (lse) */
+    uint8_t **ck, **cv; size_t cold_cap, *cold_sz; int *cold_hi, cold_rows, cold_said, stay_said;
+    VkcBuf *cold_k, *cold_v, *lse;
     int maxb, hmax, kvo_max, qo_max, ro_max, dyn_max;
     VkcBuf *prm;
     size_t *o_n1, *o_n2, *o_n3, *o_post, *o_qc, *o_rc, *o_relp, *o_cw[4], *o_aq, *o_mq, o_outq, o_final;
@@ -185,6 +190,20 @@ static size_t ink2c_kvrow_plan(int hd) {
  * shrink to what a new conversation needs after a long one, the room back to the tier (vkt_take_back). Planned for
  * the whole context, a served context of 1048576 took 11 GiB of an RX 9060 XT's 16 for the mirrors from the start, and
  * a 15K-token prompt read most of its experts from RAM: 63.1 s, against 10.3 with the context at 32768. */
+/* COLI_INK2_KV_DEVICE: the positions a global layer's mirror grows to at most (262144; 0: the whole context). Past them
+ * the mirror is a ring of the newest that many and the rest streams from the host's cold store, a slice of
+ * COLI_INK2_KV_COLD_ROWS (32768) positions a submission: at 1048576 positions int4 mirrors whole took 10.7 GiB of an RX
+ * 9060 XT's 16, at 262144 2.7. */
+static int ink2c_kv_device(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("COLI_INK2_KV_DEVICE"); v = e && *e ? atoi(e) : 262144; if (v < 0) v = 0; }
+    return v;
+}
+static int ink2c_cold_rows(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("COLI_INK2_KV_COLD_ROWS"); v = e && *e ? atoi(e) : 32768; v = v < 1024 ? 1024 : v / 32 * 32; }
+    return v;
+}
 static int ink2c_kv_start(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("COLI_INK2_KV_START"); v = e && *e ? atoi(e) : 32768; if (v < 0) v = 0; }
@@ -291,9 +310,43 @@ static Ink2Chain *ink2c_new(Model *m) {
 #undef INK2C_ARR
 #undef INK2C_ARS
     if (!(ch->o_csd = calloc((size_t)4 * NS, sizeof(size_t))) || !(ch->t_lg = calloc((size_t)L * 12, sizeof(void *)))) return NULL;
+    if (!(ch->ck = calloc((size_t)NS, sizeof(uint8_t *))) || !(ch->cv = calloc((size_t)NS, sizeof(uint8_t *))) ||
+        !(ch->cold_hi = calloc((size_t)NS, sizeof(int))) || !(ch->cold_sz = calloc((size_t)NS, sizeof(size_t)))) return NULL;
     return ch;
 }
 
+/* A cold store array: positions cold_cap of KVH heads in int4 (the codes, then the scales), in a deleted file in
+ * COLI_KV_FILE's directory where it is set (pages the kernel keeps or writes out, as the host's own K/V), else memory
+ * never touched until written */
+static size_t ink2c_cold_bytes(const Ink2Chain *ch, int KV, int hd) { return (size_t)KV * ch->cold_cap * ((size_t)hd / 2 + (size_t)hd / 8); }
+static uint8_t *ink2c_cold_map(size_t bytes) {
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+    const char *d = getenv("COLI_KV_FILE");
+    if (d && *d) {
+        char path[4096];
+        snprintf(path, sizeof path, "%s/colibri-cold-XXXXXX", d);
+        int fd = mkstemp(path);
+        if (fd >= 0) {
+            unlink(path);
+            void *p = ftruncate(fd, (off_t)bytes) == 0 ? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+            close(fd);
+            if (p != MAP_FAILED) return (uint8_t *)p;
+        }
+    }
+    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : (uint8_t *)p;
+#else
+    return (uint8_t *)calloc(1, bytes);
+#endif
+}
+static void ink2c_cold_unmap(uint8_t *p, size_t bytes) {
+    if (!p) return;
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+    munmap(p, bytes);
+#else
+    (void)bytes; free(p);
+#endif
+}
 /* The chain's own device memory freed (the per-matrix path's copies of the dense matrices stay). */
 static void ink2c_kv_wait(int v);
 static void ink2c_free_own(Model *m, Ink2Chain *ch) {
@@ -314,6 +367,11 @@ static void ink2c_free_own(Model *m, Ink2Chain *ch) {
     vkc_free(ch->rings); ch->rings = NULL;
     vkc_free(ch->prm); ch->prm = NULL;
     ch->max_t = 0; ch->hostK = NULL; ch->dt = 0;
+    vkc_free(ch->cold_k); vkc_free(ch->cold_v); vkc_free(ch->lse); ch->cold_k = ch->cold_v = ch->lse = NULL;
+    for (int v = 0; v < ch->NS && ch->ck; v++) {
+        ink2c_cold_unmap(ch->ck[v], ch->cold_sz[v]); ink2c_cold_unmap(ch->cv[v], ch->cold_sz[v]);
+        ch->ck[v] = ch->cv[v] = NULL; ch->cold_hi[v] = 0; ch->cold_sz[v] = 0;
+    }
 }
 
 /* The model's parameters on the device, its tensors resolved; NULL = the chain cannot run. */
@@ -498,7 +556,10 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
     Cfg *c = &m->c;
     const int t0 = ink2c_kv_start();
     if (need < 1) need = 1;
-    if (t0 <= 0 ? ch->max_t == m->max_t && ch->hostK == m->K : ch->dt >= need && !(ch->dt > t0 && ch->dt > 2 * need)) return 1;
+    /* int4 mirrors stop at COLI_INK2_KV_DEVICE positions, a ring of the newest from there (the cold store the rest) */
+    const int dmax = ink2c_kv_device() > 0 && ch->kvh_set && ch->kvh == 3 ? (ink2c_kv_device() < 4096 ? 4096 : ink2c_kv_device()) : 0;
+    if (t0 <= 0 ? ch->max_t == m->max_t && ch->hostK == m->K
+                : (ch->dt >= need || (dmax && ch->dt >= dmax)) && !(ch->dt > t0 && ch->dt > 2 * need)) return 1;
     if (!ch->kvh_set) {   /* int8 mirrors where asked (COLI_VK_KV8, every head dim a multiple of 4), else float16
                            * where the device takes them (every head dim even): kvh 2, 1, or 0 for float32 */
         int even = 1, four = 1, t32 = 1;
@@ -518,9 +579,46 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
         while (dt < need) dt = dt > (1 << 29) ? need : 2 * dt;
         const int top = m->max_t > need ? m->max_t : need;
         if (dt > top) dt = top;
+        const int dm = ink2c_kv_device() > 0 && ch->kvh == 3 ? (ink2c_kv_device() < 4096 ? 4096 : ink2c_kv_device()) : 0;
+        if (dm && dt > dm) dt = dm;
     }
     const int grow = t0 > 0 && ch->dt > 0;   /* the mirrors' rows so far stay: copied on the device */
     const size_t av0 = grow ? vkc_dev_avail() : 0;
+    /* int4 mirrors grow only as far as the device holds them, after what the tier gives back: past that they stay a ring
+     * of fewer positions and the rest streams from the cold store. Grown past the device's memory, the driver paged them
+     * (a 275K-token prompt: 18.3 GiB asked of 16.3, the tier giving no more) */
+    if (grow && dt > ch->dt && ch->kvh == 3) {
+        const size_t margin = (size_t)256 << 20;
+        int hdmax = 0;
+        for (int i = 0; i < c->n_layers; i++) if (L_HD(c, i) > hdmax) hdmax = L_HD(c, i);
+        for (;;) {
+            size_t net = 0, one = 0;
+            for (int i = 0; i < ch->NS; i++) {
+                const int cap = kv_ring_rows(c, i, dt);
+                if (cap == ch->cap[i]) continue;
+                size_t cw, sw;
+                ink2c_row_words(ch->kvh, L_HD(c, i), &cw, &sw);
+                const size_t nb = (size_t)L_KV(c, i) * cap * (cw + sw) * 4 * 2, ob = vkc_bytes(ch->kc[i]) + vkc_bytes(ch->vc[i]);
+                net += nb > ob ? nb - ob : 0;
+                if (nb > one) one = nb;
+            }
+            net += (size_t)VKC_DMOE_ROWS * ch->hmax * ((size_t)(dt - ch->dt) / 128 + 1) * (hdmax + 2) * sizeof(float);   /* relpart */
+            const size_t want = net + one + margin;
+            size_t av = vkc_dev_avail();
+            if (av < want) { vkt_give_back(want - av); av = vkc_dev_avail(); }
+            if (av >= want) break;
+            if (dt / 2 <= ch->dt) { dt = ch->dt; break; }
+            dt /= 2;
+        }
+        if (dt == ch->dt) {   /* what the tier gave for a growth that did not fit, back to it */
+            const size_t av1 = vkc_dev_avail();
+            if (av1 > av0 + margin) vkt_take_back(av1 - av0);
+            if (!ch->cold_said && !ch->stay_said++)
+                fprintf(stderr, "[VK] inkling2 chain: the K/V mirrors stay at %d positions, the device's memory full: past them the "
+                                "cold store\n", dt);
+            return 1;
+        }
+    }
     size_t was = 0, now = 0;
     for (int i = 0; i < ch->NS; i++) {
         int cap = kv_ring_rows(c, i, dt), hd = L_HD(c, i), KV = L_KV(c, i);
@@ -604,6 +702,7 @@ static void ink2c_host_wrote(Model *m, int zero) {
 static void ink2c_cpu_step(Model *m, int pos_base, int S) {
     Ink2Chain *ch = ink2c_of(m);
     if (!ch || !ch->ok) return;
+    for (int i = 0; i < ch->NS; i++) if (ch->cold_hi[i] > pos_base) ch->cold_hi[i] = pos_base;   /* the host's rows from it are new */
     ch->cs_where = INK2C_HOST; ch->host_zero = 0;
     for (int i = 0; i < ch->NS; i++) {
         if (ch->dlo[i] >= ch->dhi[i]) { ch->dlo[i] = pos_base; ch->dhi[i] = pos_base + S; continue; }
@@ -730,6 +829,68 @@ static int ink2c_dconv(Ink2Chain *ch, Model *m, int i, int v, int bank, VkcBuf *
                       (int)ch->o_csd[(size_t)bank * ch->NS + v], (float)sqrt((double)(2 * K + 1)), ch->snap};
     return vkc_matmul(ch->t_wp[bank][i], xin, 0, ch->dyn, 0, n) && vkc_ink2_dconv(ch->kvs, ch->dyn, ch->prm, ch->rings, &p);
 }
+/* A global layer's cold store holds positions [0, upto): the host's rows packed in int4 as push_state packs them (the
+ * device's own may differ by a code, its division not the host's), the device's slices, the log-sum-exps made. */
+static int ink2c_cold_ready(Ink2Chain *ch, Model *m, int v, int upto) {
+    Cfg *c = &m->c; const int KV = L_KV(c, v), hd = L_HD(c, v);
+    if (ch->kvh != 3 || hd % 32) return 0;
+    if (!ch->cold_k) {
+        int kvm = 0, hdm = 0;
+        for (int i = 0; i < ch->NS; i++) { if (L_KV(c, i) > kvm) kvm = L_KV(c, i); if (L_HD(c, i) > hdm) hdm = L_HD(c, i); }
+        ch->cold_rows = ink2c_cold_rows();
+        const size_t nb = (size_t)kvm * ch->cold_rows * ((size_t)hdm / 2 + (size_t)hdm / 8);
+        ch->cold_k = ink2c_dev_buf(nb); ch->cold_v = ch->cold_k ? ink2c_dev_buf(nb) : NULL;
+        if (!ch->cold_v) return 0;
+        ch->cold_cap = (size_t)ink_ctx_max() + 8;
+    }
+    if (!vkc_reserve(&ch->lse, (size_t)ch->rows * ch->hmax * 4, VKC_DEV)) return 0;
+    if (!ch->ck[v]) {
+        ch->cold_sz[v] = ink2c_cold_bytes(ch, KV, hd);
+        ch->ck[v] = ink2c_cold_map(ch->cold_sz[v]); ch->cv[v] = ch->ck[v] ? ink2c_cold_map(ch->cold_sz[v]) : NULL;
+        if (!ch->cv[v]) { ink2c_cold_unmap(ch->ck[v], ch->cold_sz[v]); ch->ck[v] = NULL; return 0; }
+        ch->cold_hi[v] = 0;
+    }
+    if (!ch->cold_said++)
+        fprintf(stderr, "[VK] inkling2 chain: K/V past %d positions: the older ones from the host's cold store, %d a slice "
+                        "(COLI_INK2_KV_DEVICE, COLI_INK2_KV_COLD_ROWS)\n", ch->dt, ch->cold_rows);
+    if (upto > (int)ch->cold_cap) return 0;
+    const int lo = ch->cold_hi[v];
+    if (lo >= upto) return 1;
+    ink2c_kv_wait(v);   /* the host's rows of the chunks before, from the worker */
+    const int hcap = kv_ring_rows(c, v, m->max_t);
+    if (hcap < upto) return 0;   /* the host's cache holds every position of a global layer */
+    const size_t cb = (size_t)KV * ch->cold_cap * (hd / 2);
+    for (int b = 0; b < 2; b++) {
+        uint8_t *st = b ? ch->cv[v] : ch->ck[v];
+        const float *src = b ? m->V[v] : m->K[v];
+        for (int h = 0; h < KV; h++)
+            kv4_pack_rows(st + ((size_t)h * ch->cold_cap + lo) * (hd / 2), (float *)(st + cb) + ((size_t)h * ch->cold_cap + lo) * (hd / 32),
+                          src + ((size_t)h * hcap + lo) * hd, upto - lo, hd);
+    }
+    ch->cold_hi[v] = upto;
+    return 1;
+}
+/* The cold store's positions [0, C) into the attention a's rows in ctx: a slice a submission (its upload in that
+ * frame's staging), each merged in by vkc_relattn_cold */
+static int ink2c_cold_attn(Ink2Chain *ch, Model *m, int v, const VkcRelAttn *a, int C) {
+    Cfg *c = &m->c; const int KV = L_KV(c, v), hd = L_HD(c, v), CW = ch->cold_rows;
+    const size_t cb = (size_t)KV * ch->cold_cap * (hd / 2);
+    int ok = 1;
+    for (int c0 = 0; ok && c0 < C; c0 += CW) {
+        const int c1 = C - c0 < CW ? C : c0 + CW, nr = c1 - c0;
+        ok = vkc_submit(0) && vkc_begin();
+        for (int b = 0; b < 2 && ok; b++) {
+            const uint8_t *st = b ? ch->cv[v] : ch->ck[v];
+            VkcBuf *dst = b ? ch->cold_v : ch->cold_k;
+            for (int h = 0; h < KV && ok; h++)
+                ok = vkc_write(dst, (size_t)h * CW * hd / 8, st + ((size_t)h * ch->cold_cap + c0) * (hd / 2), (size_t)nr * (hd / 2)) &&
+                     vkc_write(dst, (size_t)KV * CW * hd / 8 + (size_t)h * CW * hd / 32,
+                               (const float *)(st + cb) + ((size_t)h * ch->cold_cap + c0) * (hd / 32), (size_t)nr * (hd / 32) * sizeof(float));
+        }
+        ok = ok && vkc_relattn_cold(ch->q, ch->cold_k, ch->cold_v, ch->ctx, ch->ts, ch->lse, a, c0, c1, CW, 0);
+    }
+    return ok;
+}
 /* the attention from nq (and nk, nv on a global layer, or with a loop pass's messages: sep): o_proj's
  * rows into a, the step's K/V rows into state layer v's cache on the device and into kvd */
 static int ink2c_attention(Ink2Chain *ch, Model *m, int i, int v, int sep, int n, int pb, VkcBuf *kvdst, size_t ko, size_t vstride) {
@@ -753,8 +914,17 @@ static int ink2c_attention(Ink2Chain *ch, Model *m, int i, int v, int sep, int n
                     0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i], local ? R : 0,
                     (float)(1.0 / sqrt((double)hd)), 1, 2 * R};
     VkcEw gate = {VKC_EW_SIGMUL, n * H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    ok = ok && vkc_relattn(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, &a) &&
-         vkc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate);
+    /* a global layer past its mirror: the ring holds the newest cap positions before pb, the cold store the rest; the
+     * ring's part leaves its log-sum-exps for the cold part's merge */
+    const int C = !local && pb > cap ? pb - cap : 0;
+    if (C && ok && !ink2c_cold_ready(ch, m, v, C)) {
+        fprintf(stderr, "[VK] inkling2 chain: the cold store for %d positions of state layer %d failed\n", C, v);
+        return 0;
+    }
+    if (C) vkc_relattn_split(C, ch->lse, 0);
+    ok = ok && vkc_relattn(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, &a);
+    if (C) { vkc_relattn_split(0, NULL, -1); ok = ok && ink2c_cold_attn(ch, m, v, &a, C); }
+    ok = ok && vkc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate);
     if (!ok) return 0;
     /* the step's rows into the cache after the attention read them: the last `cap` of them */
     int s0 = n > cap ? n - cap : 0, nr = (n - s0) * KV;
@@ -931,6 +1101,7 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
     if (!ch || ch->failed) return 0;
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, blkn = c->res_block > 0 ? c->res_block : 1;
     int mirror_ok = ink2c_mirror(ch, m, pos_base + S);
+    for (int i = 0; i < ch->NS; i++) if (ch->cold_hi[i] > pos_base) ch->cold_hi[i] = pos_base;   /* this forward writes them again */
     int CH = mirror_ok ? ink2c_chunk_rows(ch, m) : 1, rows = S < CH ? S : CH;
     if (!mirror_ok || pos_base + S > m->max_t || !ink2c_scratch(ch, m, rows) ||
         (want_x && !vkc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), VKC_DOWN))) {
