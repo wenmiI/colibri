@@ -139,6 +139,7 @@ typedef struct {
      * formats' grouped GEMMs (qmatmul_grp_bd.comp: [0] down, [1] gate+up) a pipeline per
      * (pass, ggml type), made on first use */
     VkShaderModule mod_rows, mod_grp[2]; VkPipeline rows; VkPipeline grp[2][64]; uint8_t grp_tried[2][64];
+    VkShaderModule mod_cseg; VkPipeline cseg; int cseg_tried;   /* chain_conv_seg.comp: a chunk's short convolutions by segments */
     VkShaderModule mod_grpc[2]; VkPipeline grpc[2][64]; uint8_t grpc_tried[2][64];   /* qmatmul_grp*_bdc.comp: the same on the matrix units */
     VkShaderModule mod_grpw[2]; VkPipeline grpw[2][64]; uint8_t grpw_tried[2][64];   /* qmatmul_grp*_bdcw.comp: their wider item */
     VkShaderModule mod_bdgc; VkPipeline bdgc[64]; uint8_t bdgc_tried[64];             /* qmatmul_gemm_bdc.comp: a GGUF's prompt GEMM on them */
@@ -3840,11 +3841,29 @@ int vkc_ink2_clip(VkcBuf *x, VkcBuf *prm, const VkcInk2Clip *p) {
     uint32_t gx, gy; grid((uint64_t)p->nseg, &gx, &gy);
     return record(pipe, bd, 4, pc, sizeof pc, gx, gy, 1);
 }
+/* chain_conv_seg.comp: a chunk's short convolutions (vkc_sconv's mode 0, vkc_ink2_dconv) with each channel's rows
+ * in segments, a thread a segment, where no MTP verify keeps the state after each row; COLI_VK_CONV_SEG=0 keeps one
+ * thread a channel. RX 9060 XT, Inkling-2-Mini: see docs/ENVIRONMENT.md */
+static VkPipeline cseg_pipe(void) {
+    if (!KC.cseg_tried) {
+        KC.cseg_tried = 1;
+        const char *e = getenv("COLI_VK_CONV_SEG");
+        if (!(e && *e == '0') && (KC.mod_cseg = load_module(KC.core.spv_path, "chain_conv_seg.spv"))) KC.cseg = make_pipe(KC.mod_cseg, NULL);
+    }
+    return KC.cseg;
+}
 int vkc_ink2_dconv(VkcBuf *x, VkcBuf *dyn, VkcBuf *prm, VkcBuf *ring, const VkcInk2Dconv *p) {
     VkPipeline pipe = kx_pipe(2);
     KC.kind = PK_DNCONV;
     if (!pipe || p->S < 0 || p->C < 1 || p->K < 1 || p->K > 9 || p->hd < 1 || p->C % p->hd) return 0;
     if (p->S == 0) return open_frame() && !KC.lost;
+    VkPipeline sp = p->snap > 0 ? VK_NULL_HANDLE : cseg_pipe();
+    if (sp) {
+        int32_t sc[12] = {1, p->S, p->C, p->K, p->x_off, p->x_row, p->st_off, p->ring_off, p->d_off, p->d_row, p->hd, 0};
+        memcpy(&sc[11], &p->fc, 4);
+        VkcBind sb[4] = {B(x, 1), B(prm, 0), B(ring, 1), B(dyn, 0)};
+        return record(sp, sb, 4, sc, sizeof sc, (uint32_t)((p->C + 31) / 32), 1, 1);
+    }
     int32_t pc[13] = {2, p->S, p->C, p->K, p->x_off, p->x_row, p->d_off, p->d_row, p->st_off, p->ring_off, p->hd, 0, p->snap};
     memcpy(&pc[11], &p->fc, 4);
     VkcBind bd[4] = {B(x, 1), B(dyn, 0), B(prm, 0), B(ring, 1)};
@@ -3857,9 +3876,23 @@ int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
     KC.kind = p->mode == 0 ? PK_DNCONV : PK_EW;
     uint32_t gx, gy;
     if (p->mode == 0) {
+        /* mode 0's result divided by fc (> 0 and not 1): chain_conv_seg.comp's in the same pass, else mode 2 after */
+        const float fc = p->fc > 0.f ? p->fc : 1.f;
+        VkPipeline sp = p->n > 0 || p->S < 1 ? VK_NULL_HANDLE : cseg_pipe();
+        if (sp) {
+            int32_t sc[12] = {0, p->S, p->C, p->CK, p->x_off, p->x_row, p->w_off, p->ring_off, 0, 0, 1, 0};
+            memcpy(&sc[11], &fc, 4);
+            VkcBind sb[4] = {B(x, 1), B(w, 0), B(ring, 1), B(NULL, 0)};
+            return record(sp, sb, 4, sc, sizeof sc, (uint32_t)((p->C + 31) / 32), 1, 1);
+        }
         VkcBind bd[3] = {B(x, 1), B(w, 0), B(ring, 1)};
         grid(((uint64_t)p->C + 63) / 64, &gx, &gy);
-        return record(pipe, bd, 3, p, sizeof *p, gx, gy, 1);
+        int ok = record(pipe, bd, 3, p, sizeof *p, gx, gy, 1);
+        if (ok && fc != 1.f) {
+            VkcSconv dv = {2, 0, 0, 0, p->x_off, 0, 0, 0, p->S * p->C, fc};
+            ok = vkc_sconv(x, NULL, NULL, &dv);
+        }
+        return ok;
     }
     VkcBind bd[1] = {B(x, 1)};
     grid(((uint64_t)p->n + 63) / 64, &gx, &gy);
@@ -4663,6 +4696,8 @@ void vkc_shutdown(void) {
     if (KC.mod_moe_i8) vkDestroyShaderModule(KC.dev, KC.mod_moe_i8, NULL);
     if (KC.rows) vkDestroyPipeline(KC.dev, KC.rows, NULL);
     if (KC.mod_rows) vkDestroyShaderModule(KC.dev, KC.mod_rows, NULL);
+    if (KC.cseg) vkDestroyPipeline(KC.dev, KC.cseg, NULL);
+    if (KC.mod_cseg) vkDestroyShaderModule(KC.dev, KC.mod_cseg, NULL);
     for (int v = 0; v < 2; v++) {
         for (int t = 0; t < 64; t++) if (KC.grp[v][t]) vkDestroyPipeline(KC.dev, KC.grp[v][t], NULL);
         if (KC.mod_grp[v]) vkDestroyShaderModule(KC.dev, KC.mod_grp[v], NULL);

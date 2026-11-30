@@ -594,9 +594,10 @@ static int ink2c_norm(VkcBuf *x, VkcBuf *w, size_t wo, VkcBuf *y, int rows, int 
 /* a static short convolution through bank `bank` and its scale: (conv + input) / sqrt(K + 1);
  * the taps of weight layer i, the state of state layer v */
 static int ink2c_sconv(Ink2Chain *ch, VkcBuf *x, size_t xo, int n, int C, int bank, int i, int v, const Cfg *c) {
-    VkcSconv p = {0, n, C, c->conv_k, (int)xo, C, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], ch->snap, 1.f};
-    VkcSconv dv = {2, 0, 0, 0, (int)xo, 0, 0, 0, n * C, (float)sqrt((double)(c->conv_k + 1))};
-    return vkc_sconv(x, ch->prm, ch->rings, &p) && vkc_sconv(x, NULL, NULL, &dv);
+    /* the convolution, then the division by sqrt(K + 1) (vkc_sconv: in one pass where it can) */
+    VkcSconv p = {0, n, C, c->conv_k, (int)xo, C, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], ch->snap,
+                  (float)sqrt((double)(c->conv_k + 1))};
+    return vkc_sconv(x, ch->prm, ch->rings, &p);
 }
 /* a global layer's dynamic convolution of K (bank 0, from nk) or V (bank 1, from nv) in kvs */
 static int ink2c_dconv(Ink2Chain *ch, Model *m, int i, int v, int bank, VkcBuf *xin, int n) {

@@ -416,7 +416,8 @@ int vkc_mhc(int mode, VkcBuf *x, VkcBuf *m, VkcBuf *hp, VkcBuf *prm, VkcBuf *y, 
 /* Inkling's ops, their pipelines made on first use (an engine checks *_ready at setup:
  * a build without the shader keeps every other op, and that engine's chain off).
  * chain_sconv.comp (mode 0: the depthwise causal short convolution, residual inside, in
- * place, its ring carried; mode 1: x *= fc over n floats; mode 2: x /= fc) */
+ * place, its ring carried, then divided by fc where fc > 0 and not 1; mode 1: x *= fc over n floats; mode 2: x /= fc).
+ * Mode 0 without an MTP verify's states (n 0) goes to chain_conv_seg.comp (COLI_VK_CONV_SEG) */
 typedef struct { int mode, S, C, CK, x_off, x_row, w_off, ring_off, n; float fc; } VkcSconv;
 int  vkc_sconv_ready(void);
 int  vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p);

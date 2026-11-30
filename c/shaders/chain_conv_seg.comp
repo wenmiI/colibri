@@ -1,0 +1,67 @@
+#version 450
+// Inkling's causal short convolutions over a prompt chunk's rows, in place (vk_chain.c, vkc_sconv mode 0 and
+// vkc_ink2_dconv without an MTP verify's snapshots), with each channel's rows in SEGS segments, a thread a segment:
+// chain_sconv.comp and chain_ink2.comp's mode 2 walk every row of a channel in one thread, a 1024-row chunk on 36 or
+// 4 workgroups (RX 9060 XT, Inkling-2-Mini: ~0.4 ms a call, 190 calls a chunk). A thread first reads the CH - 1
+// inputs before its segment (the ring's for the chunk's first, oldest first, else the rows'), the workgroup's
+// barrier, then walks its segment as those shaders walk theirs, the same operations in the same order: the same
+// values. The segment that holds the last row leaves the ring the chunk's last K-1 inputs.
+//   mode 0, the short convolution (chain_sconv.comp's mode 0), its result divided by fc (chain_sconv.comp's mode 2,
+//     the separate dispatch that followed it; fc 1 for none):
+//       x[s][c] = (sum_{k < K-1} w[c][k] * hist[k] + w[c][K-1] * x[s][c] + x[s][c]) / fc
+//   mode 1, a global layer's dynamic short convolution (chain_ink2.comp's mode 2): channel c, head c / hd,
+//       tap(lag) = st[w_off + lag*C + c] + dyn[d_off + s*d_row + h*K + lag]
+//       x[s][c] = (x[s][c] * tap(0) + sum_{lag >= 1} hist[K-1-lag] * tap(lag) + x[s][c]) / fc
+// A workgroup: CH channels by SEGS segments (256 threads). K <= 9.
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+#define CH 32
+#define SEGS 8
+
+layout(std430, binding = 0) buffer XB { float x[]; };
+layout(std430, binding = 1) readonly buffer WB { float w[]; };    // mode 0's taps, mode 1's static ones (prm)
+layout(std430, binding = 2) buffer RB { float ring[]; };
+layout(std430, binding = 3) readonly buffer DB { float dyn[]; };  // mode 1: the rows' own taps
+
+layout(push_constant) uniform P {
+    int mode, S, C, K, x_off, x_row, w_off, ring_off, d_off, d_row, hd;
+    float fc;
+} p;
+
+void main() {
+    const int t = int(gl_LocalInvocationID.x), c = int(gl_WorkGroupID.x) * CH + t % CH, seg = t / CH;
+    const int R = (p.S + SEGS - 1) / SEGS, s0 = seg * R, s1 = min(p.S, s0 + R), nh = p.K - 1;
+    const bool live = c < p.C && s0 < p.S;
+    float hist[8];
+    [[unroll]] for (int k = 0; k < 8; k++) {
+        hist[k] = 0.0;
+        if (live && k < nh) {
+            const int r = s0 - nh + k;   // the row of hist[k]; before the chunk: the ring's
+            hist[k] = r < 0 ? ring[p.ring_off + c * nh + (nh + r)] : x[p.x_off + r * p.x_row + c];
+        }
+    }
+    barrier();   // every segment's inputs are read before any is written
+    if (!live) return;
+    const int h = p.mode == 1 ? c / p.hd : 0;
+    float wl = 0.0;
+    if (p.mode == 0) wl = w[p.w_off + c * p.K + p.K - 1];
+    for (int s = s0; s < s1; s++) {
+        const int xi = p.x_off + s * p.x_row + c;
+        const float cur = x[xi];
+        float acc;
+        if (p.mode == 0) {
+            acc = 0.0;
+            [[unroll]] for (int k = 0; k < 8; k++) if (k < nh) acc += w[p.w_off + c * p.K + k] * hist[k];
+            acc += wl * cur;
+        } else {
+            const int db = p.d_off + s * p.d_row + h * p.K;
+            acc = cur * (w[p.w_off + c] + dyn[db]);
+            [[unroll]] for (int lag = 1; lag < 9; lag++)
+                if (lag < p.K) acc += hist[nh - lag] * (w[p.w_off + lag * p.C + c] + dyn[db + lag]);
+        }
+        x[xi] = (acc + cur) / p.fc;
+        [[unroll]] for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
+        [[unroll]] for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
+    }
+    if (s1 == p.S) [[unroll]] for (int k = 0; k < 8; k++) if (k < nh) ring[p.ring_off + c * nh + k] = hist[k];
+}
