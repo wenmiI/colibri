@@ -3629,6 +3629,9 @@ static void bd_fix(int t, uint8_t *b) {
     /* F16, BF16: a value of either sign, magnitudes 2^-9 .. 2^-1 (b is one value here) */
     case GQ_F16: b[1] = (uint8_t)((rnd() & 0x80) | (0x18 + rnd() % 20)); break;
     case GQ_BF16: { int e = 118 + (int)(rnd() % 8); b[1] = (uint8_t)((rnd() & 0x80) | (e >> 1)); b[0] = (uint8_t)(((e & 1) << 7) | (b[0] & 0x7f)); break; }
+    /* NVFP4: four E4M3 scales, 0.125 .. 0.47, now and then 5 * 2^-9 (a subnormal one: the f16 halves of its
+     * codes' products then the smallest the matrix units' decode makes) */
+    case GQ_NVFP4: for (int i = 0; i < 4; i++) b[i] = (uint8_t)(rnd() % 6 == 0 ? 0x05 : 0x20 + rnd() % 16); break;
     case GQ_IQ1_M: {   /* d is the scales' four top nibbles: 0x24n0, n of 0..2 */
         int n1 = (int)(rnd() % 3);
         b[49] = (uint8_t)(b[49] & 0x0F); b[51] = (uint8_t)((b[51] & 0x0F) | (n1 << 4));
@@ -5308,6 +5311,10 @@ int main(int argc, char **argv) {
         test_moe_rows(GQ_IQ2_XXS, GQ_IQ3_S, 200, 4, 12, 512, 256);
         test_moe_rows(GQ_Q8_0, GQ_Q8_0, 300, 8, 16, 576, 320);
         test_moe_rows(GQ_IQ4_XS, GQ_IQ2_S, 144, 4, 12, 512, 256);
+        /* NVFP4 (Inkling-2's experts): the item, the wider one (its own decode), an output block past D */
+        test_moe_rows(GQ_NVFP4, GQ_NVFP4, 40, 4, 12, 512, 256);
+        test_moe_rows(GQ_NVFP4, GQ_NVFP4, 200, 4, 12, 512, 256);
+        test_moe_rows(GQ_NVFP4, GQ_NVFP4, 300, 8, 16, 576, 320);
         /* and our own formats: int8 rows, int4 rows, int4 per 64 and per 32 (qmatmul_grp_q.comp) */
         test_moe_rows_q(1, 0, 40, 4, 12, 512, 256);
         test_moe_rows_q(2, 0, 40, 4, 12, 512, 256);

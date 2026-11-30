@@ -1,17 +1,24 @@
 #version 450
 // qmatmul_grp_bdc.comp at a wider item (vk_chain.c, vkc_moe_rows: a prompt chunk's routed
 // experts of a GGUF on the dense chain, when the experts have rows enough): the same expert
-// table, bindings and push constants; an item 64 rows of one expert and 128 decoded rows of
-// its matrices (64 outputs of gate and 64 of up with GATE_UP, else 128 outputs), through
-// the input in steps of 64. Every thread decodes one of the 128 rows' two 32-weight steps
-// (bdstep.glsl) to f16 and rounds 16 of the expert's input values; each weight step serves
-// 64 rows and each input step 128 outputs, twice qmatmul_grp_bdc.comp's. The 32 accumulator
-// tiles go to the subgroups in turn: with GATE_UP a subgroup holds a gate tile and its up
-// tile, so silu(gate) * up is taken on the accumulators. A tile whose 16 rows are all the
-// expert's, at contiguous packed rows, goes to memory as it is; the down pass's (rows to
-// their pairs) and a partial tile through a subgroup's patch. The items come from
-// chain_moe_rows.comp's plan at 64 rows a tile and these output blocks. Not bit-identical
-// to qmatmul_grp_bd.comp (f16 operands).
+// table and bindings; an item 64 rows of one expert and 128 decoded rows of its matrices (64
+// outputs of gate and 64 of up with GATE_UP, else 128 outputs), through the input in steps of
+// 64. The inputs come as f16 pairs (8 a uvec4: vkc_moe_rows rounds the tokens' rows once,
+// chain_moe_rows.comp's mode 4, and the gate+up pass writes its hidden rows so), held to
+// +-65504 as qmatmul_grp_bdc.comp's. Every thread decodes one of the 128 rows' two 32-weight
+// halves of a step to f16: NVFP4 in its own few integer steps (each code's sign and magnitude
+// bits put in an f16, times 2^14 and the block's E4M3 scale: exact in f16, the same halves
+// bdstep.glsl's floats round to), its next step's words loaded before this step's products so
+// their time passes under them; every other type through bdstep.glsl. A subgroup holds a block
+// of the 32 accumulator tiles: down 4 rows tiles by NC/4 decoded tiles, gate+up NC/2 rows tiles
+// by an outputs tile's gate tile and its up tile (so silu(gate) * up is taken on the
+// accumulators), its operands loaded from shared memory once a step for the whole block
+// (RX 9060 XT, RADV: the products alone 7.1 -> 4.0 ms a layer of Inkling-2-Mini's experts at
+// 1024 rows). A tile whose 16 rows are all the expert's, at contiguous packed rows, goes to
+// memory as it is; the down pass's (rows to their pairs) and a partial tile through a
+// subgroup's patch; the gate+up pass's always through it, as f16 pairs. The items come from
+// chain_moe_rows.comp's plan at 64 rows a tile and these output blocks. Not bit-identical to
+// qmatmul_grp_bd.comp (f16 operands).
 //   y[s,o]   = sum_i x[s,i] * w[o,i]                                       (default)
 //   hid[s,o] = silu(gate[s,o]) * up[s,o], clamped as expert_act.comp's act 0  (-DGATE_UP)
 #extension GL_KHR_cooperative_matrix : require
@@ -29,10 +36,11 @@ layout(constant_id = 1) const uint SGS = 32u;   // the subgroup size the pipelin
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WRef4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer TRef { uint v[]; };   // blockdec_table.h's table
-layout(std430, binding = 0) readonly buffer X  { vec4 x4[]; };     // packed rows of all experts
+layout(std430, binding = 0) readonly buffer X  { uvec4 x16[]; };   // packed rows of all experts, f16 pairs
 layout(std430, binding = 1) readonly buffer IT { uvec4 items[]; };  // (expert, first row, output block, -)
 layout(std430, binding = 2) readonly buffer ET { uint etab[]; };    // 16 uints per expert (qmatmul_grp.comp's; [14..15] the table)
 layout(std430, binding = 3) writeonly buffer Y { float y[]; };      // packed output rows
+layout(std430, binding = 3) writeonly buffer Y16 { uint y16[]; };   // GATE_UP: the hidden rows, f16 pairs
 layout(std430, binding = 4) readonly buffer AM { int amap[]; };     // kgat > 0: qmatmul_grp.comp's
 layout(push_constant) uniform P { int I, O; float limit; int ibase; int kgat; int rpw; int act; float a, b; } p;
 // GATE_UP's activation: act 0 SwiGLU (limit as expert_act.comp's), 1 SiTU-GLU a*tanh(g/a)*sigmoid(g) *
@@ -53,6 +61,11 @@ float glu(float g, float u) {
 #endif
 #define TK 64u
 const uint NC = 32u * SGS / 256u;   // accumulator tiles a subgroup: 4 at subgroups of 32, 8 at 64
+#ifdef GATE_UP
+const uint QT = 2u, RT = NC / 2u;   // a subgroup's decoded tiles (gate, up) and rows tiles
+#else
+const uint QT = NC / 4u, RT = 4u;
+#endif
 // tile (a, kt) of 16 x 16 halves, element (row, k) at row * 16 + k:
 //   weights: decoded row tile a (gate 0-3, up 4-7 with GATE_UP), at (a * 4 + kt) * 64 uvec2s
 //   inputs: row tile a, at (a * 4 + kt) * 32 uvec4s
@@ -68,7 +81,6 @@ uint pk(float a, float b) { return packFloat2x16(f16vec2(float16_t(a), float16_t
 // sums with it; the CUDA f16 GEMMs hold x the same way), a NaN kept a NaN. The weights, a
 // format's codes times its scales, stay well inside f16 and skip it
 float h16(float a) { return isnan(a) ? a : clamp(a, -65504.0, 65504.0); }
-uint pkx(float a, float b) { return pk(h16(a), h16(b)); }
 WRef g_bw; WRef4 g_bw4; bool g_b16; TRef g_tab;
 uint g_row, g_k0;   // the decoding thread's row of the item (0..127), the step's first vec4
 void bs_put(vec4 w, uint i) {
@@ -80,6 +92,27 @@ void bs_put(vec4 w, uint i) {
 #define BS_ACC(w, i) bs_put((w), (i))
 #define BS_G(i) g_tab.v[i]
 #include "bdstep.glsl"
+
+// NVFP4: four codes' (the nibbles of x's bytes: x & 0x0F0F0F0F) halves, k and k + 1 in each uint, times d
+// (2^14 makes the f16 that the codes' bits build, sign at 15, the two exponent bits and the mantissa bit at
+// 9..11, their E2M1 value; then the scale; both products exact in f16)
+uvec2 nv4(uint x, f16vec2 d) {
+    uint p01 = (x & 0xFFu) | ((x & 0xFF00u) << 8), p23 = ((x >> 16) & 0xFFu) | ((x >> 8) & 0xFF0000u);
+    p01 = ((p01 & 0x00070007u) << 9) | ((p01 & 0x00080008u) << 12);
+    p23 = ((p23 & 0x00070007u) << 9) | ((p23 & 0x00080008u) << 12);
+    const f16vec2 c = f16vec2(float16_t(16384.0));
+    return uvec2(packFloat2x16(unpackFloat2x16(p01) * c * d), packFloat2x16(unpackFloat2x16(p23) * c * d));
+}
+// a group of 16 (codes w0, w1: byte j's low nibble weight j, its high one 8 + j) into decoded row r's
+// tile column kt
+void nv_group(uint r, uint kt, uint sb, uint w0, uint w1) {
+    f16vec2 d = f16vec2(float16_t(2.0 * bs_ue4m3_half(sb)));
+    uint at = (((r >> 4u) * 4u + kt) * 16u + (r & 15u)) * 4u;
+    sw2[at] = nv4(w0 & 0x0F0F0F0Fu, d);
+    sw2[at + 1u] = nv4(w1 & 0x0F0F0F0Fu, d);
+    sw2[at + 2u] = nv4((w0 >> 4) & 0x0F0F0F0Fu, d);
+    sw2[at + 3u] = nv4((w1 >> 4) & 0x0F0F0F0Fu, d);
+}
 
 void main() {
     uint tid = gl_LocalInvocationID.x, nsg = gl_NumSubgroups, sgi = gl_SubgroupID;
@@ -96,7 +129,7 @@ void main() {
     if (esc == 0.0) esc = 1.0;
     uint s0 = it.y, o0 = it.z * BO, K = uint(p.I), O = uint(p.O);
     g_tab = TRef(uvec2(etab[eb + 14u], etab[eb + 15u]));
-    bs_tables_fill(T, int(tid));
+    if (T != 40) bs_tables_fill(T, int(tid));
 
     // the decoding thread's matrix and row, for every step
     uint r = tid >> 1;
@@ -109,80 +142,89 @@ void main() {
 #endif
     g_bw = WRef(a); g_bw4 = WRef4(a); g_b16 = (a.x & 15u) == 0u;
     g_row = r;
+    // the thread's two uvec4s of a step's inputs: rows e / 8 of the item, 8 halves at (e % 8) * 8
+    uint xi[2]; bool xok[2]; uint xs[2];
+    [[unroll]] for (uint i = 0u; i < 2u; i++) {
+        uint e = tid + i * 256u, rr = e / (TK / 8u), k = (e - rr * (TK / 8u)) * 8u;
+        xok[i] = s0 + rr < S;
+        uint xr = xoff + s0 + min(rr, S - 1u - s0);
+#ifdef GATE_UP
+        if (p.kgat > 0) xr = uint(amap[xr]) / uint(p.kgat);
+#endif
+        xi[i] = (xr * K + k) / 8u;
+        xs[i] = ((rr >> 4u) * 4u + (k >> 4u)) * 32u + (rr & 15u) * 2u + ((k & 15u) >> 3u);
+    }
 
-    // accumulator tile c = sgi + j * nsg: rows tile c % 4, decoded rows tile c / 4; with GATE_UP
-    // acc[2m] is pair m's gate tile (c = 2m's outputs tile), acc[2m + 1] its up tile
+    // accumulator acc[qq * RT + tt]: rows tile rt0 + tt, decoded rows tile dq(qq)
+#ifdef GATE_UP
+    uint rt0 = (sgi / 4u) * RT, dq0 = sgi % 4u, dqs = 4u;   // dq(qq) = dq0 + qq * dqs: the gate tile, its up tile
+#else
+    uint rt0 = 0u, dq0 = sgi * QT, dqs = 1u;
+#endif
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NC];
     [[unroll]] for (uint j = 0u; j < NC; j++) acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A[RT];
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
+    // a step's products: each rows tile's operand loaded once for the block's decoded tiles
+#define MMA_STEP() \
+    [[unroll]] for (uint kt = 0u; kt < 4u; kt++) { \
+        [[unroll]] for (uint tt = 0u; tt < RT; tt++) \
+            coopMatLoad(A[tt], sx, ((rt0 + tt) * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor); \
+        [[unroll]] for (uint qq = 0u; qq < QT; qq++) { \
+            coopMatLoad(B, sw2, ((dq0 + qq * dqs) * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor); \
+            [[unroll]] for (uint tt = 0u; tt < RT; tt++) acc[qq * RT + tt] = coopMatMulAdd(A[tt], B, acc[qq * RT + tt]); \
+        } \
+    }
 
-    for (uint k0 = 0u; k0 < K; k0 += TK) {
-        barrier();   // the last step is read (and, the first time, the tables are in)
-        g_k0 = k0 / 4u;
-        bs_step(T, o * rowWords * 4u, k0 / 32u + (tid & 1u));
-        // the rows' inputs: 64 x 64 values, 8 a uvec4, two a thread
-        [[unroll]] for (uint e = tid; e < TM * TK / 8u; e += 256u) {
-            uint rr = e / (TK / 8u), k = (e - rr * (TK / 8u)) * 8u;
-            bool ok = s0 + rr < S;
-            uint xr = xoff + s0 + min(rr, S - 1u - s0);
-#ifdef GATE_UP
-            if (p.kgat > 0) xr = uint(amap[xr]) / uint(p.kgat);
-#endif
-            vec4 va = vec4(0.0), vb = vec4(0.0);
-            if (ok) { uint i4 = (xr * K + k0 + k) / 4u; va = x4[i4]; vb = x4[i4 + 1u]; }
-            sx[((rr >> 4u) * 4u + (k >> 4u)) * 32u + (rr & 15u) * 2u + ((k & 15u) >> 3u)] =
-                uvec4(pkx(va.x, va.y), pkx(va.z, va.w), pkx(vb.x, vb.y), pkx(vb.z, vb.w));
+    if (T == 40) {
+        // NVFP4: a step is a block of 64 (36 bytes, 9 words: four E4M3 scales, then 8 bytes a group of 16);
+        // this thread's half: groups 2h and 2h + 1, its block's scales word and their four code words
+        uint h = tid & 1u, wb = o * rowWords;
+        uint pw0, pw1, pw2, pw3, pw4;
+        uvec4 px0, px1;
+#define NV_LOAD(kk) { uint q_ = wb + ((kk) / 64u) * 9u; pw0 = g_bw.v[q_]; pw1 = g_bw.v[q_ + 1u + 4u * h]; \
+        pw2 = g_bw.v[q_ + 2u + 4u * h]; pw3 = g_bw.v[q_ + 3u + 4u * h]; pw4 = g_bw.v[q_ + 4u + 4u * h]; \
+        px0 = xok[0] ? x16[xi[0] + (kk) / 8u] : uvec4(0u); px1 = xok[1] ? x16[xi[1] + (kk) / 8u] : uvec4(0u); }
+        NV_LOAD(0u)
+        for (uint k0 = 0u; k0 < K; k0 += TK) {
+            barrier();   // the last step's products are done with the tiles
+            nv_group(r, 2u * h, (pw0 >> (16u * h)) & 255u, pw1, pw2);
+            nv_group(r, 2u * h + 1u, (pw0 >> (16u * h + 8u)) & 255u, pw3, pw4);
+            sx[xs[0]] = px0; sx[xs[1]] = px1;
+            barrier();
+            if (k0 + TK < K) NV_LOAD(k0 + TK)   // in flight under this step's products
+            MMA_STEP()
         }
-        barrier();
-#ifdef GATE_UP
-        [[unroll]] for (uint m = 0u; m < NC / 2u; m++) {
-            uint c = sgi + m * nsg, t = c % 4u, q = c / 4u;
-            [[unroll]] for (uint kt = 0u; kt < 4u; kt++) {
-                coopMatLoad(A, sx, (t * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(B, sw2, (q * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
-                acc[2u * m] = coopMatMulAdd(A, B, acc[2u * m]);
-                coopMatLoad(B, sw2, ((q + 4u) * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
-                acc[2u * m + 1u] = coopMatMulAdd(A, B, acc[2u * m + 1u]);
-            }
+    } else {
+        for (uint k0 = 0u; k0 < K; k0 += TK) {
+            barrier();   // the last step is read (and, the first time, the tables are in)
+            g_k0 = k0 / 4u;
+            bs_step(T, o * rowWords * 4u, k0 / 32u + (tid & 1u));
+            [[unroll]] for (uint i = 0u; i < 2u; i++) sx[xs[i]] = xok[i] ? x16[xi[i] + k0 / 8u] : uvec4(0u);
+            barrier();
+            MMA_STEP()
         }
-#else
-        [[unroll]] for (uint j = 0u; j < NC; j++) {
-            uint c = sgi + j * nsg, t = c % 4u, q = c / 4u;
-            [[unroll]] for (uint kt = 0u; kt < 4u; kt++) {
-                coopMatLoad(A, sx, (t * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(B, sw2, (q * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
-                acc[j] = coopMatMulAdd(A, B, acc[j]);
-            }
-        }
-#endif
     }
 
     uint lane = gl_SubgroupInvocationID, sgsz = gl_SubgroupSize;
 #ifdef GATE_UP
-    [[unroll]] for (uint m = 0u; m < NC / 2u; m++) {
-        uint c = sgi + m * nsg, r0 = s0 + (c % 4u) * 16u, n0 = o0 + (c / 4u) * 16u;
+    [[unroll]] for (uint tt = 0u; tt < RT; tt++) {
+        uint r0 = s0 + (rt0 + tt) * 16u, n0 = o0 + dq0 * 16u;
         if (r0 >= S || n0 >= O) continue;   // subgroup-uniform
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h = acc[2u * m];
-        for (int i = 0; i < h.length(); i++) {
-            float g = acc[2u * m][i] * esc, u = acc[2u * m + 1u][i] * esc;
-            h[i] = glu(g, u);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> hh = acc[tt];
+        for (int i = 0; i < hh.length(); i++) hh[i] = glu(acc[tt][i] * esc, acc[RT + tt][i] * esc);
+        coopMatStore(hh, spatch, sgi * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared(); subgroupBarrier();
+        for (uint e = lane; e < 128u; e += sgsz) {   // two outputs a uint: n0 and O even
+            uint rr = e / 8u, n = (e % 8u) * 2u;
+            if (r0 + rr < S && n0 + n < O)
+                y16[((xoff + r0 + rr) * O + n0 + n) / 2u] = pk(h16(spatch[sgi * 256u + rr * 16u + n]), h16(spatch[sgi * 256u + rr * 16u + n + 1u]));
         }
-        if (r0 + 16u <= S && n0 + 16u <= O) {
-            coopMatStore(h, y, (xoff + r0) * O + n0, O, gl_CooperativeMatrixLayoutRowMajor);
-        } else {
-            coopMatStore(h, spatch, sgi * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-            subgroupMemoryBarrierShared(); subgroupBarrier();
-            for (uint e = lane; e < 256u; e += sgsz) {
-                uint rr = e / 16u, n = e % 16u;
-                if (r0 + rr < S && n0 + n < O) y[(xoff + r0 + rr) * O + n0 + n] = spatch[sgi * 256u + e];
-            }
-            subgroupMemoryBarrierShared(); subgroupBarrier();
-        }
+        subgroupMemoryBarrierShared(); subgroupBarrier();
     }
 #else
-    [[unroll]] for (uint j = 0u; j < NC; j++) {
-        uint c = sgi + j * nsg, r0 = s0 + (c % 4u) * 16u, n0 = o0 + (c / 4u) * 16u;
+    [[unroll]] for (uint qq = 0u; qq < QT; qq++) [[unroll]] for (uint tt = 0u; tt < RT; tt++) {
+        uint j = qq * RT + tt, r0 = s0 + (rt0 + tt) * 16u, n0 = o0 + (dq0 + qq * dqs) * 16u;
         if (r0 >= S || n0 >= O) continue;   // subgroup-uniform
         if (esc != 1.0) for (int i = 0; i < acc[j].length(); i++) acc[j][i] *= esc;
         if (p.kgat <= 0 && r0 + 16u <= S && n0 + 16u <= O) {

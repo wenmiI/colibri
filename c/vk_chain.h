@@ -542,7 +542,7 @@ int vkc_moe_ready(void);
  * experts' block formats), D and I multiples of 64; y as vkc_moe's. The tables and the
  * rows' hidden and down outputs live in *r between calls (vkc_moe_rows_free). 0 when the
  * device lacks the pipelines (vkc_moe_rows_ready) or a parameter is out of range. */
-typedef struct { VkcBuf *cnt, *amap, *items, *etab, *aux, *hid, *yk; } VkcMoeRows;
+typedef struct { VkcBuf *cnt, *amap, *items, *etab, *aux, *hid, *yk, *x16; } VkcMoeRows;
 int vkc_moe_rows_ready(int gfmt, int dfmt);
 int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r, VkcBuf *y, const VkcMoe *p);
 void vkc_moe_rows_free(VkcMoeRows *r);

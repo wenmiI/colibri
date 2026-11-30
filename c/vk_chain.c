@@ -148,7 +148,6 @@ typedef struct {
     int rows_tried;
     int discrete;                     /* a discrete card: vkc_prewarm's default */
     int gv2_all;                      /* chain_gemv2 for every int8 decode matrix it takes (COLI_VK_CHAIN_GEMV2=1, or not NVIDIA) */
-    int amd;                          /* the device is AMD's (grp_wide_rows' default) */
     VkPipeline pipe[P_NPIPE];
     VkPipeline gemm[VKC_GEMM_MAX]; int gemm_bm[VKC_GEMM_MAX], gemm_bn[VKC_GEMM_MAX], ngemm;
     VkPipeline dnrec[VKC_DNREC_MAX]; int dnrec_kd[VKC_DNREC_MAX], ndnrec;
@@ -589,7 +588,6 @@ int vkc_init(void) {
          * was faster for all but a few long rows (matmul_in) */
         const char *g2 = getenv("COLI_VK_CHAIN_GEMV2");
         KC.gv2_all = (g2 && *g2 == '1') || pp.vendorID != 0x10DE;
-        KC.amd = pp.vendorID == 0x1002;
     }
     KC.align = KC.core.ssbo_align > 16 ? KC.core.ssbo_align : 16;
     VkDescriptorSetLayoutBinding b[VKC_BIND];
@@ -3346,14 +3344,12 @@ static VkPipeline grpw_pipe(int v, int t) {
     return KC.grpw[v][t];
 }
 /* the experts' rows a chunk's pairs give each on average from which the wider item takes both
- * passes: COLI_VK_GRP_WIDE (0 never) */
-/* the wider item from this many rows an expert on average (COLI_VK_GRP_WIDE; 0 never): 32, but never on AMD's, where
- * qmatmul_grp*_bdc.comp's item was faster at every chunk (RX 9060 XT, RADV, Inkling-2-Mini's NVFP4 experts, the rows
- * bench: 512 rows 7.3 ms a layer against 10.5 wide, 1024 11.8 against 15.2, 2048 21.1 against 25.2; its 15310-token
- * prompt 22.7 -> 21.2 s) */
+ * passes: COLI_VK_GRP_WIDE (0 never). On an RX 9060 XT (RADV) the wider item is the faster at every
+ * chunk the rows bench measured (Inkling-2-Mini's NVFP4 experts a layer: 64 rows 3.7 ms against 4.9,
+ * 1024 6.2 against 11.8, 2048 10.1 against 21.1; Q4_K 1024 rows 7.4 against 10.7, 128 even) */
 static int grp_wide_rows(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("COLI_VK_GRP_WIDE"); v = e && *e ? atoi(e) : KC.amd ? 0 : 32; if (v < 0) v = 0; }
+    if (v < 0) { const char *e = getenv("COLI_VK_GRP_WIDE"); v = e && *e ? atoi(e) : 32; if (v < 0) v = 0; }
     return v;
 }
 /* One dispatch whose group counts the device wrote (args at byte off of a buffer an earlier
@@ -3414,8 +3410,8 @@ int vkc_moe_rows_ready(int gfmt, int dfmt) {
     return (bd || q) && rows_make() && rows_pipe(1, gfmt, 0) && rows_pipe(0, dfmt, 0);
 }
 void vkc_moe_rows_free(VkcMoeRows *r) {
-    VkcBuf **b[7] = {&r->cnt, &r->amap, &r->items, &r->etab, &r->aux, &r->hid, &r->yk};
-    for (int k = 0; k < 7; k++) if (*b[k]) { vkc_free(*b[k]); *b[k] = NULL; }
+    VkcBuf **b[8] = {&r->cnt, &r->amap, &r->items, &r->etab, &r->aux, &r->hid, &r->yk, &r->x16};
+    for (int k = 0; k < 8; k++) if (*b[k]) { vkc_free(*b[k]); *b[k] = NULL; }
 }
 int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r, VkcBuf *y, const VkcMoe *p) {
     KC.kind = PK_MOE;
@@ -3436,7 +3432,7 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     if (!vkc_reserve(&r->cnt, (size_t)3 * E * 4, VKC_DEV) || !vkc_reserve(&r->amap, pairs * 4, VKC_DEV) ||
         !vkc_reserve(&r->items, 2 * imax * 16, VKC_DEV) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
         !vkc_reserve(&r->aux, 32, VKC_DEV) || !vkc_reserve(&r->hid, pairs * p->I * 4, VKC_DEV) ||
-        !vkc_reserve(&r->yk, pairs * p->D * 4, VKC_DEV)) return 0;
+        !vkc_reserve(&r->yk, pairs * p->D * 4, VKC_DEV) || (wide && !vkc_reserve(&r->x16, (size_t)p->S * p->D * 2, VKC_DEV))) return 0;
     struct { int mode, S, K, E, D, I, t_off, imax, i_off, i_row, w_off, w_row, y_off, y_row; uint32_t tab_lo, tab_hi; int tm, bo1, bo0; } pc =
         {0, p->S, p->K, E, p->D, p->I, p->t_off, (int)imax, p->i_off, p->i_row, p->w_off, p->w_row, p->y_off, p->y_row,
          (uint32_t)ta, (uint32_t)(ta >> 32), tm, bo1, bo0};
@@ -3446,10 +3442,17 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     int ok = vkc_zero(r->cnt, 0, (size_t)E) && record(KC.rows, sb, 7, &pc, sizeof pc, gp, 1, 1);
     pc.mode = 1; ok = ok && record(KC.rows, sb, 7, &pc, sizeof pc, 1, 1, 1);
     pc.mode = 2; ok = ok && record(KC.rows, sb, 7, &pc, sizeof pc, gp, 1, 1);
+    /* the wider item reads f16 pairs: the tokens' rows rounded once (mode 4), and the gate+up pass writes its
+     * hidden rows so for the down pass (qmatmul_grp*_bdcw.comp) */
+    if (wide) {
+        pc.mode = 4;
+        VkcBind cb[7] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(x, 0), B(r->x16, 1)};
+        ok = ok && record(KC.rows, cb, 7, &pc, sizeof pc, (uint32_t)(((size_t)p->S * p->D / 2 + 255) / 256), 1, 1);
+    }
     /* gate+up: the tokens' rows gathered by amap into the packed hidden rows */
     struct { int I, O; float limit; int ibase, kgat, rpw; int act; float a, b; } pg = {p->D, p->I, p->limit, 0, p->K, 0, p->act, p->a, p->b};
     size_t eb0 = (size_t)16 * E * 4;   /* the down pass's table */
-    VkcBind gb[5] = {B(x, 0), B(r->items, 0), {r->etab->buf, 0, eb0, 0}, B(r->hid, 1), B(r->amap, 0)};
+    VkcBind gb[5] = {B(wide ? r->x16 : x, 0), B(r->items, 0), {r->etab->buf, 0, eb0, 0}, B(r->hid, 1), B(r->amap, 0)};
     r->etab->last_frame = KC.serial;
     /* on the matrix units unless the caller keeps the floats (p->floats: the tier's host pool,
      * whose experts the GEMMs read over PCIe; there the floats' were faster) */

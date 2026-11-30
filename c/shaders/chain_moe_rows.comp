@@ -15,11 +15,16 @@
 //           order: each row's output is its own sums, the same in every order)
 //   mode 3, sum: one workgroup a (row, 256 outputs), y[s][o] = the sum over k in rank
 //           order of w[s][k] * yk[s*K + k][o], from 0 (chain_moe.comp's mode 2)
+//   mode 4, round: one thread a pair of values, the S x D tokens' rows (binding 5) as f16
+//           pairs (binding 6) for the wider item's gate+up pass (qmatmul_grp_gate_up_bdcw.comp),
+//           held to +-65504 and rounded as the matrix units' GEMMs round their operands, once
+//           for all its items
 // The source table (vk_dmoe.h's, coli_vk_xb_expert_entry's 32 words an expert): [0..1]
 // gate, [2..3] its scales, [4..5] up, [6..7], [8..9] down, [10..11]; [12] gate/up format,
 // [13] their row words, [14] gs, [15] down's format, [16], [17]; [18] 1 = resident; [19] and [20] gate/up's and
 // down's scales outside the blocks (vk_dmoe.h, 0 = none), each pass's item [13]. An
 // expert not resident (or a slot of -1) takes no row.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer ID { int ids[]; };
@@ -43,6 +48,7 @@ layout(push_constant) uniform P {
 } p;
 
 #define ENT 32u
+float h16(float a) { return isnan(a) ? a : clamp(a, -65504.0, 65504.0); }   // qmatmul_grp_bdc.comp's
 shared uint sh_n[256];
 
 bool live(int e) { return e >= 0 && e < p.E && tab[uint(p.t_off + e) * ENT + 18u] != 0u; }
@@ -71,6 +77,12 @@ void main() {
             acc += rw[p.w_off + s * p.w_row + k] * yk[(s * p.K + k) * p.D + oc];
         }
         if (o < p.D) y[p.y_off + s * p.y_row + o] = acc;
+        return;
+    }
+    if (p.mode == 4) {
+        uint q = gl_WorkGroupID.x * 256u + tid;
+        if (q >= uint(p.S) * uint(p.D) / 2u) return;
+        aux[q] = packFloat2x16(f16vec2(float16_t(h16(yk[2u * q])), float16_t(h16(yk[2u * q + 1u]))));
         return;
     }
     // mode 1: one workgroup; a thread takes experts tid, tid + 256, ...
