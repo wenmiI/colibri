@@ -1,12 +1,18 @@
 #version 450
 // qmatmul_gemm_bdc.comp at twice the tile (vk_chain.c, matmul_bd: a GGUF's dense matrices for a
 // prompt's rows, the types with no grid in shared memory): 128 outputs (rows of W) for 128 rows
-// of x a workgroup through I in steps of 64. Every thread decodes one of the 128 rows' two
-// 32-weight steps (bdstep.glsl) to f16 and rounds 32 of the x rows' values; each W step serves
-// 128 rows of x and each x step 128 outputs, twice the 64 tile's. The 64 accumulator tiles go
-// to the subgroups in turn. The tables keep four words for the types that read none of them
-// (bdstep.glsl's IQ grids and ksigns): a shared array of a size that is not whole 16 bytes
-// misaligned the matrix loads after it. Needs I a multiple of 64.
+// of x a workgroup. A subgroup holds a block of the 64 accumulator tiles (4 x rows tiles by NC/4
+// outputs tiles) and loads each operand from shared memory once a step for the whole block
+// (qmatmul_grp_bdcw.comp's way). Q8_0 goes in half steps (32 inputs, its block) on two buffers of
+// tiles: each thread decodes half a block of one of the 128 rows in integer steps (the bytes put
+// in f16s as 1024 + 128 + b, less 1152, times the block's scale: the one rounding bdstep.glsl's
+// floats make) and rounds 16 of the x rows' values into one buffer while the other's products run,
+// the half step after's words in flight under them. Every other type in steps of 64 on one buffer,
+// a thread one of the 128 rows' two 32-weight steps (bdstep.glsl) and 32 of x's values. RX 9060 XT
+// (RADV), Inkling-2-Mini's dense matrices a layer pass at 1024 rows: 3.9 -> 2.3 ms (Q8_0). The tables
+// keep four words for the types that read none of them (bdstep.glsl's IQ grids and ksigns): a shared
+// array of a size that is not whole 16 bytes misaligned the matrix loads after it. Needs I a multiple
+// of 64.
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -32,12 +38,18 @@ layout(push_constant) uniform P {
 #define TK 64u
 #define NT (TM / 16u)   // 16 x 16 tiles a side
 const uint NC = NT * NT * SGS / 256u;   // accumulator tiles a subgroup: 8 at subgroups of 32, 16 at 64
+const uint RT = 4u, QT = NC / RT;       // its block: rows tiles by outputs tiles
 // tile (a, kt) of 16 x 16 halves, element (row, k) at row * 16 + k:
 //   W: output tile a, at (a * 4 + kt) * 64 uvec2s (4 halves each)
 //   x: row tile a, at (a * 4 + kt) * 32 uvec4s (8 halves each)
 shared uvec2 sw2[NT * 4u * 64u];
 shared uvec4 sx[NT * 4u * 32u];
 shared float spatch[8u * 256u];    // a subgroup's partial tile (up to 8 subgroups)
+// Q8_0's half steps on two buffers, in uvec4s: buffer b's W tile (a, kt), kt 0 or 1, at b * 512 + (a * 2 + kt)
+// * 32 (x's alike in qx), row r's halves 0..7 at r * 2, 8..15 at r * 2 + 1; after the steps the
+// subgroups' patches (64 uvec4s each) in qw
+shared uvec4 qw[2u * 512u];
+shared uvec4 qx[2u * 512u];
 shared float bs_kvt[16];
 shared uint bs_grid[4];
 shared uint bs_ks[4];
@@ -60,53 +72,118 @@ void bs_put(vec4 w, uint i) {
 #define BS_G(i) gt[i]
 #include "bdstep.glsl"
 
+// Q8_0: four signed bytes' halves (k and k + 1 in each uint) times d: each byte b as the f16 1024 + (b + 128)
+// (exact: 0x6400 is 1024, its ulp 1), less 1152, then the scale (one rounding of the exact product)
+uvec2 q8x4(uint c, f16vec2 d) {
+    uint u = c ^ 0x80808080u;
+    uint p01 = (u & 0xFFu) | ((u & 0xFF00u) << 8) | 0x64006400u, p23 = ((u >> 16) & 0xFFu) | ((u >> 8) & 0xFF0000u) | 0x64006400u;
+    const f16vec2 m = f16vec2(float16_t(1152.0));
+    return uvec2(packFloat2x16((unpackFloat2x16(p01) - m) * d), packFloat2x16((unpackFloat2x16(p23) - m) * d));
+}
+// a subgroup's tile on its way out, and its element e (row e / 16, column e % 16)
+void patch_put(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m, uint sg) {
+    if (T == 8) coopMatStore(m, qw, sg * 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+    else coopMatStore(m, spatch, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+}
+float patch_get(uint sg, uint e) { return T == 8 ? uintBitsToFloat(qw[sg * 64u + e / 4u][e % 4u]) : spatch[sg * 256u + e]; }
+
 void main() {
     uint tid = gl_LocalInvocationID.x, nsg = gl_NumSubgroups, sgi = gl_SubgroupID;
     uint o0 = gl_WorkGroupID.x * TM, s0 = gl_WorkGroupID.y * TM;
     uint S = uint(p.S), K = uint(p.I), O = uint(p.O);
-    bs_tables_fill(T, int(tid));
-    // accumulator tile c = sgi + j * nsg: x rows tile c % NT, outputs tile c / NT
+    if (T != 8) bs_tables_fill(T, int(tid));
+    // accumulator acc[qq * RT + tt]: x rows tile rt0 + tt, outputs tile qt0 + qq
+    uint rt0 = (sgi % (NT / RT)) * RT, qt0 = (sgi / (NT / RT)) * QT;
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NC];
     [[unroll]] for (uint j = 0u; j < NC; j++) acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A[RT];
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B;
-    for (uint k0 = 0u; k0 < K; k0 += TK) {
-        barrier();   // the last step is read (and, the first time, the tables are in)
-        {   // row tid / 2, step k0 / 32 + tid % 2
-            uint r = tid >> 1, o = min(o0 + r, O - 1u);
-            g_row = r; g_k0 = k0 / 4u;
-            bs_step(T, o * uint(p.rowWords) * 4u, k0 / 32u + (tid & 1u));
+    // a step's products, NKT tiles along k: each rows tile's operand loaded once for the block's outputs tiles
+    // (W's tile (a, kt) at wbase + (a * NKT + kt) * WT of array wa, WS elements a row; x's at xbase + (a * NKT + kt) * 32)
+#define MMA_STEPK(wa, wbase, WT, WS, xa, xbase, NKT) \
+    [[unroll]] for (uint kt = 0u; kt < (NKT); kt++) { \
+        [[unroll]] for (uint tt = 0u; tt < RT; tt++) \
+            coopMatLoad(A[tt], xa, (xbase) + ((rt0 + tt) * (NKT) + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor); \
+        [[unroll]] for (uint qq = 0u; qq < QT; qq++) { \
+            coopMatLoad(B, wa, (wbase) + ((qt0 + qq) * (NKT) + kt) * (WT), (WS), gl_CooperativeMatrixLayoutColumnMajor); \
+            [[unroll]] for (uint tt = 0u; tt < RT; tt++) acc[qq * RT + tt] = coopMatMulAdd(A[tt], B, acc[qq * RT + tt]); \
+        } \
+    }
+
+    if (T == 8) {
+        // Q8_0: a block is 34 bytes (an f16 scale, 32 signed bytes), two of them 17 words; half step st is
+        // block st of each row, this thread's row r's half h (16 bytes, one tile column), and two uvec4s of
+        // x (rows e / 4, 8 values at (e % 4) * 8, e = tid and tid + 256)
+        uint r = tid >> 1, h = tid & 1u, o = min(o0 + r, O - 1u), wb = o * uint(p.rowWords), ns = K / 32u;
+        uint hd, c0, c1, c2, c3;
+        vec4 xa0, xb0, xa1, xb1;
+        uint xi0, xi1, xs0, xs1;
+        {
+            uint e = tid, rr = e / 4u, k = (e % 4u) * 8u;
+            xi0 = (min(s0 + rr, S - 1u) * K + k) / 4u; xs0 = ((rr >> 4u) * 2u + (k >> 4u)) * 32u + (rr & 15u) * 2u + ((k & 15u) >> 3u);
+            e = tid + 256u; rr = e / 4u; k = (e % 4u) * 8u;
+            xi1 = (min(s0 + rr, S - 1u) * K + k) / 4u; xs1 = ((rr >> 4u) * 2u + (k >> 4u)) * 32u + (rr & 15u) * 2u + ((k & 15u) >> 3u);
         }
-        // x rows: 128 x 64 values, 8 a uvec4, four a thread
-        [[unroll]] for (uint e = tid; e < TM * TK / 8u; e += 256u) {
-            uint r = e / (TK / 8u), k = (e - r * (TK / 8u)) * 8u, s = min(s0 + r, S - 1u);
-            uint b = (s * K + k0 + k) >> 2;   // two vec4 loads, not eight scalar ones
-            vec4 a = x4[b], c = x4[b + 1u];
-            sx[((r >> 4u) * 4u + (k >> 4u)) * 32u + (r & 15u) * 2u + ((k & 15u) >> 3u)] =
-                uvec4(pkx(a.x, a.y), pkx(a.z, a.w), pkx(c.x, c.y), pkx(c.z, c.w));
-        }
+        uint hws = ((r >> 4u) * 2u + h) * 32u + (r & 15u) * 2u;
+        // block st's words: an even block at the pair's word 0 (its scale the low half, its bytes from byte 2:
+        // a thread's 16 across five words), an odd one at word 8 (the scale the high half) and from word 9
+#define Q_LOAD(st_) { uint b_ = wb + ((st_) >> 1u) * 17u; \
+        if (((st_) & 1u) == 0u) { uint a_ = b_ + 4u * h, w4_ = w1[a_ + 4u]; hd = w1[b_] & 0xFFFFu; \
+            uint w0_ = w1[a_], w1_ = w1[a_ + 1u], w2_ = w1[a_ + 2u], w3_ = w1[a_ + 3u]; \
+            c0 = (w0_ >> 16) | (w1_ << 16); c1 = (w1_ >> 16) | (w2_ << 16); c2 = (w2_ >> 16) | (w3_ << 16); c3 = (w3_ >> 16) | (w4_ << 16); } \
+        else { uint a_ = b_ + 9u + 4u * h; hd = w1[b_ + 8u] >> 16; c0 = w1[a_]; c1 = w1[a_ + 1u]; c2 = w1[a_ + 2u]; c3 = w1[a_ + 3u]; } \
+        uint kk_ = (st_) * 8u; xa0 = x4[xi0 + kk_]; xb0 = x4[xi0 + kk_ + 1u]; xa1 = x4[xi1 + kk_]; xb1 = x4[xi1 + kk_ + 1u]; }
+#define Q_STORE(nb) { f16vec2 d_ = f16vec2(unpackFloat2x16(hd).x); uint at_ = (nb) * 512u + hws; \
+        qw[at_] = uvec4(q8x4(c0, d_), q8x4(c1, d_)); qw[at_ + 1u] = uvec4(q8x4(c2, d_), q8x4(c3, d_)); \
+        qx[(nb) * 512u + xs0] = uvec4(pkx(xa0.x, xa0.y), pkx(xa0.z, xa0.w), pkx(xb0.x, xb0.y), pkx(xb0.z, xb0.w)); \
+        qx[(nb) * 512u + xs1] = uvec4(pkx(xa1.x, xa1.y), pkx(xa1.z, xa1.w), pkx(xb1.x, xb1.y), pkx(xb1.z, xb1.w)); }
+        Q_LOAD(0u)
+        Q_STORE(0u)
+        if (ns > 1u) Q_LOAD(1u)
         barrier();
-        [[unroll]] for (uint j = 0u; j < NC; j++) {
-            uint c = sgi + j * nsg, t = c % NT, q = c / NT;
-            [[unroll]] for (uint kt = 0u; kt < 4u; kt++) {
-                coopMatLoad(A, sx, (t * 4u + kt) * 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(B, sw2, (q * 4u + kt) * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
-                acc[j] = coopMatMulAdd(A, B, acc[j]);
+        // half step st's products on buffer st & 1 while st + 1 is decoded into the other: one barrier a half
+        // step (the one before it read what st + 1 now writes; the one after makes it whole)
+        for (uint st = 0u; st < ns; st++) {
+            uint cb = st & 1u;
+            if (st + 1u < ns) {
+                Q_STORE(cb ^ 1u)
+                if (st + 2u < ns) Q_LOAD(st + 2u)
             }
+            MMA_STEPK(qw, cb * 512u, 32u, 2u, qx, cb * 512u, 2u)
+            barrier();
+        }
+    } else {
+        for (uint k0 = 0u; k0 < K; k0 += TK) {
+            barrier();   // the last step is read (and, the first time, the tables are in)
+            {   // row tid / 2, step k0 / 32 + tid % 2
+                uint r = tid >> 1, o = min(o0 + r, O - 1u);
+                g_row = r; g_k0 = k0 / 4u;
+                bs_step(T, o * uint(p.rowWords) * 4u, k0 / 32u + (tid & 1u));
+            }
+            // x rows: 128 x 64 values, 8 a uvec4, four a thread
+            [[unroll]] for (uint e = tid; e < TM * TK / 8u; e += 256u) {
+                uint r = e / (TK / 8u), k = (e - r * (TK / 8u)) * 8u, s = min(s0 + r, S - 1u);
+                uint b = (s * K + k0 + k) >> 2;   // two vec4 loads, not eight scalar ones
+                vec4 a = x4[b], c = x4[b + 1u];
+                sx[((r >> 4u) * 4u + (k >> 4u)) * 32u + (r & 15u) * 2u + ((k & 15u) >> 3u)] =
+                    uvec4(pkx(a.x, a.y), pkx(a.z, a.w), pkx(c.x, c.y), pkx(c.z, c.w));
+            }
+            barrier();
+            MMA_STEPK(sw2, 0u, 64u, 4u, sx, 0u, 4u)
         }
     }
     uint lane = gl_SubgroupInvocationID, sgsz = gl_SubgroupSize;
-    [[unroll]] for (uint j = 0u; j < NC; j++) {
-        uint c = sgi + j * nsg, r0 = s0 + (c % NT) * 16u, n0 = o0 + (c / NT) * 16u;
+    [[unroll]] for (uint qq = 0u; qq < QT; qq++) [[unroll]] for (uint tt = 0u; tt < RT; tt++) {
+        uint j = qq * RT + tt, r0 = s0 + (rt0 + tt) * 16u, n0 = o0 + (qt0 + qq) * 16u;
         if (r0 >= S || n0 >= O) continue;   // subgroup-uniform
         if (r0 + 16u <= S && n0 + 16u <= O) {
             coopMatStore(acc[j], y, r0 * O + n0, O, gl_CooperativeMatrixLayoutRowMajor);
         } else {
-            coopMatStore(acc[j], spatch, sgi * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            patch_put(acc[j], sgi);
             subgroupMemoryBarrierShared(); subgroupBarrier();
             for (uint e = lane; e < 256u; e += sgsz) {
                 uint rr = e / 16u, n = e % 16u;
-                if (r0 + rr < S && n0 + n < O) y[(r0 + rr) * O + n0 + n] = spatch[sgi * 256u + e];
+                if (r0 + rr < S && n0 + n < O) y[(r0 + rr) * O + n0 + n] = patch_get(sgi, e);
             }
             subgroupMemoryBarrierShared(); subgroupBarrier();
         }

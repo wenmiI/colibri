@@ -4529,6 +4529,57 @@ static void bench_rows(void) {
     free(t); free(ex); free(tab); free(wg); free(wd); free(sg); free(sd);
 }
 
+/* COLI_VK_CHAIN_BENCH=gemm: a prompt chunk's dense matrices (vkc_matmul, S rows) at Inkling-2-Mini's
+ * shapes a layer pass (q and the attention gate 2304 -> 3072, k and v -> 1024, rel -> 384, o 3072 -> 2304),
+ * in Q8_0 (COLI_VK_BENCH_FMTS "fmt": 100 + a ggml type, random blocks), S rows (COLI_VK_BENCH_ROWS, 1024),
+ * L passes of matrices of their own (COLI_VK_BENCH_L, 8) so the weights come from memory;
+ * COLI_VK_BENCH_SHAPES "I O I O ..." other shapes. Each shape's time too (its own frames). */
+static void bench_gemm(void) {
+    int S = 1024, L = 8, fmt = 108, sh[32] = {2304, 3072, 2304, 3072, 2304, 1024, 2304, 1024, 2304, 384, 3072, 2304}, ns = 6;
+    const char *re = getenv("COLI_VK_BENCH_ROWS"), *le = getenv("COLI_VK_BENCH_L"), *fe = getenv("COLI_VK_BENCH_FMTS"),
+               *se = getenv("COLI_VK_BENCH_SHAPES");
+    if (re && atoi(re) > 0) S = atoi(re);
+    if (le && atoi(le) > 0) L = atoi(le);
+    if (fe && *fe) fmt = atoi(fe);
+    if (se && *se) { ns = 0; const char *c = se; int a, b, n; while (ns < 16 && sscanf(c, "%d %d%n", &a, &b, &n) == 2) { sh[2 * ns] = a; sh[2 * ns + 1] = b; ns++; c += n; } }
+    ColiVkTensor **t = calloc((size_t)L * ns, sizeof *t);
+    int ok = t != NULL, imax = 0, omax = 0;
+    double flops = 0;
+    for (int j = 0; j < ns; j++) { if (sh[2 * j] > imax) imax = sh[2 * j]; if (sh[2 * j + 1] > omax) omax = sh[2 * j + 1]; flops += 2.0 * S * sh[2 * j] * sh[2 * j + 1]; }
+    for (int j = 0; j < ns && ok; j++) {
+        int I = sh[2 * j], O = sh[2 * j + 1];
+        size_t rb = coli_vk_tensor_row_bytes(fmt, I);
+        uint8_t *w = malloc(rb * O);
+        ok = w != NULL;
+        for (size_t i = 0; ok && i < rb * O; i++) w[i] = (uint8_t)(rnd() & 0x3B);   /* small f16 scales */
+        for (int l = 0; l < L && ok; l++) ok = coli_vk_tensor_ensure(&t[l * ns + j], w, NULL, fmt, I, O, 0);
+        free(w);
+    }
+    if (!ok) { printf("bench gemm: not on this device\n"); goto done; }
+    {
+        float *x = fvec((size_t)S * imax, 1.f);
+        VkcBuf *xb = up(x, (size_t)S * imax), *yb = vkc_buf((size_t)S * omax * 4, VKC_DEV);
+        for (int only = -1; only < ns && ok; only++) {   /* -1: a whole pass, then each shape alone */
+            double best = 1e9;
+            for (int r = 0; r < 4 && ok; r++) {
+                ok = vkc_begin();
+                for (int l = 0; l < L && ok; l++)
+                    for (int j = 0; j < ns && ok; j++) if (only < 0 || only == j) ok = vkc_matmul(t[l * ns + j], xb, 0, yb, 0, S);
+                double t0 = bnow(); ok = vkc_submit(1) && ok; double dt = bnow() - t0;
+                if (r && dt < best) best = dt;
+            }
+            double fl = only < 0 ? flops : 2.0 * S * sh[2 * only] * sh[2 * only + 1];
+            if (!ok) { printf("bench gemm: the frame failed\n"); break; }
+            if (only < 0) printf("bench gemm fmt %d S %d, %d shapes a pass: %.0f us a pass (%.2f TFLOPS)\n", fmt, S, ns, best * 1e6 / L, fl * L / best / 1e12);
+            else printf("  %5d -> %5d: %6.0f us (%.2f TFLOPS)\n", sh[2 * only], sh[2 * only + 1], best * 1e6 / L, fl * L / best / 1e12);
+        }
+        vkc_free(xb); vkc_free(yb); free(x);
+    }
+done:
+    for (int i = 0; t && i < L * ns; i++) if (t[i]) coli_vk_tensor_free(t[i]);
+    free(t);
+}
+
 /* COLI_VK_CHAIN_BENCH=kda: the KDA recurrence (GLM-5.3's, Kimi K3's linear attention) for a
  * prompt chunk: H heads (COLI_VK_BENCH_VH, 32) of KD = VD = 128 (COLI_VK_BENCH_KD), S rows
  * (COLI_VK_BENCH_ROWS, 512); COLI_VK_KDA_ROWS=0 for chain_kda's one row at a time */
@@ -4893,6 +4944,7 @@ int main(int argc, char **argv) {
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "bd")) bench_bd();
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "relattn")) { bench_relattn_dec(); return 0; }
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "relattn_prompt")) { bench_relattn_prompt(); return 0; }
+        if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "gemm")) { bench_gemm(); return 0; }
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "small")) bench_small();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "moe")) bench_moe();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "xb")) bench_xb();
