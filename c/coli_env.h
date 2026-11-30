@@ -313,6 +313,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"COLI_INK2_KV_COLD_ROWS", CE_INT, CE_INKLING, 0, NULL},
     {"COLI_INK2_KV_DEVICE", CE_INT, CE_INKLING, 0, NULL},
     {"COLI_INK2_KV_START", CE_INT, CE_INKLING, 0, NULL},
+    {"COLI_INK2_LEND", CE_BOOL, CE_INKLING, 0, NULL},
     {"COLI_K3_CKPT",                     CE_STR   , CE_KIMI                                         , 0             , NULL},
     {"COLI_K3_CKPT_DIR",                 CE_STR   , CE_KIMI                                         , 0             , NULL},
     {"COLI_KEEP_F32",                    CE_STR   , CE_QWEN                                         , 0             , NULL},

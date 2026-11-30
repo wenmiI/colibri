@@ -56,6 +56,8 @@ typedef struct VkcBuf VkcBuf;
 #define VKC_DOWN 2
 #define VKC_HOST 3   /* host memory read in place (vkc_host): bound read-only, never written */
 #define VKC_ADDR 4   /* device memory of its own with a device address (vkc_buf_addr) */
+#define VKC_SCRATCH 5   /* device memory as VKC_DEV, from a pool of its own: an engine's buffers it frees together (a prompt chunk's, inkling2_chain.h) give their blocks back to the driver */
+size_t vkc_dev_pool_bytes(int scratch_only);   /* the device memory the chain's pools hold from the driver (VKC_SCRATCH's alone) */
 
 int  vkc_init(void);          /* after coli_vk_init; 1 = the chain's pipelines are up */
 int  vkc_ready(void);

@@ -115,6 +115,9 @@ static struct {
      * residents that gave way; dfree: the device copies of those, freed at a quiescent point;
      * vram_routed: routed pairs the dense chain found in the device's memory */
     int full, promote_rate, upromos;
+    /* the dense chain's loan (vkt_lend): places beyond the budget, filled by promotions of host pool experts that keep
+     * their pool copy (so a give-back drops them at no cost); loan_rate the promotions a forward meanwhile */
+    int loan, loan_rate;
     ColiVkExpert **dfree; int ndfree, cdfree;
     unsigned long long ups, up_victims, vram_routed;
     unsigned long long dec_routed, dec_vram;   /* the same in steps of up to VKT_UP_ROWS rows (decode, a verify) */
@@ -617,7 +620,8 @@ static void quiesce(void) {
             v->up = 0; T.queued--; T.dque[0]--;
             ColiVkExpert *e = d[i].ok ? coli_vk_xb_expert(d[i].g, d[i].u, d[i].d) : NULL;
             if (e) {
-                v->ex = e; v->host = 0; T.dres[0]++; T.dres[2]--; T.ups++;
+                v->ex = e; v->host = 0; T.dres[0]++; T.ups++;
+                if (T.full) T.dres[2]--;   /* the loan's: the pool copy keeps its place there */
                 note_change(d[i].layer * T.c.experts + d[i].eid);
                 T.uploads++; T.upload_bytes += coli_vk_tensor_bytes(d[i].g) + coli_vk_tensor_bytes(d[i].u) + coli_vk_tensor_bytes(d[i].d);
                 continue;
@@ -730,6 +734,7 @@ static void refresh_candidates(void) {
     for (size_t i = 0; i < n; i++) {
         VSlot *v = &T.s[i];
         if (v->state != VS_RESIDENT || (T.full && (v->host || !v->hex))) continue;
+        if (!T.full && v->hex) continue;   /* a loan's copy, or its pool copy (vkt_lend): a give-back drops the copy, no one displaces it */
         int k = vcls_of((int)(i / (size_t)T.c.experts)), *c = T.cand[k];
         uint64_t sc = score(v), *cs = T.cand_score[k];
         if (T.ncand[k] == VKT_CAND && sc >= cs[VKT_CAND - 1]) continue;
@@ -865,9 +870,13 @@ int vkt_wants(int layer, int eid) {
  * dense chain's books after its frame (vkt_dev_count), or a batch's step after its issue. */
 static void promote(int layer, int e) {
     VSlot *v = slot(layer, e);
-    if (!T.full || v->state != VS_RESIDENT || !v->host || v->up || !v->hex || kind_of(layer) || T.upromos >= T.promote_rate) return;
+    const int loan = !T.full && T.loan > 0;   /* the loan's places: free ones only, the pool copy kept */
+    if (!(T.full || loan) || v->state != VS_RESIDENT || !v->host || v->up || (!v->hex && !loan) || kind_of(layer) ||
+        T.upromos >= (loan ? T.loan_rate : T.promote_rate)) return;
     int victim = -1, from = vcls_of(layer);
+    if (loan && T.dres[0] + T.dque[0] >= T.dmax[0]) return;
     if (T.dres[0] + T.dque[0] >= T.dmax[0] && (victim = pick_victim(layer, score(v), &from)) < 0) return;
+    if (loan && !v->hex) v->hex = v->ex;   /* its pool copy, which stays the expert's */
     pthread_mutex_lock(&T.mx);
     int qfull = T.qn >= VKT_QCAP;
     pthread_mutex_unlock(&T.mx);
@@ -3145,6 +3154,7 @@ static void host_init(long long all) {
     coli_vk_tier_pool_limit_dev(2, lim);
     T.dmax[2] = (int)fit; T.max_resident += (int)fit; T.h_budget = lim;
     T.promote_rate = T.full ? rate : 0;
+    T.loan_rate = rate;
     if (given) T.c.ram_given(T.c.ram_ctx, given == 2 ? T.c.ram_reserve : lim);
     char hb[32];
     if (T.full)
@@ -3233,6 +3243,7 @@ size_t vkt_give_back(size_t bytes) {
     for (size_t i = 0; i < n; i++) {
         VSlot *v = &T.s[i];
         if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex || v->host || kind_of((int)(i / T.c.experts))) continue;
+        if (!T.full && v->hex && v->hex != v->ex) continue;   /* the loan's copies: their blocks go first, at no cost */
         int blk[6], m = coli_vk_xb_expert_blocks(v->ex, blk, 6);
         for (int j = 0; j < m; j++) if (blk[j] >= 0 && blk[j] < nb) hp[2 * blk[j]] += 1.0 + (double)score(v);
     }
@@ -3246,7 +3257,7 @@ size_t vkt_give_back(size_t bytes) {
         int blk[6], m = coli_vk_xb_expert_blocks(v->ex, blk, 6), hit = 0;
         for (int j = 0; j < m; j++) hit |= blk[j] >= 0 && blk[j] < nb && pick[blk[j]];
         if (!hit) continue;
-        if (T.full && v->hex && v->hex != v->ex) {   /* to its host pool copy, as promote's victim */
+        if (v->hex && v->hex != v->ex) {   /* to its host pool copy, as promote's victim (T.full, or the loan's copy) */
             if (T.ndfree == T.cdfree) {
                 int nc = T.cdfree ? 2 * T.cdfree : 64;
                 ColiVkExpert **g = realloc(T.dfree, (size_t)nc * sizeof(*g));
@@ -3254,7 +3265,8 @@ size_t vkt_give_back(size_t bytes) {
                 T.dfree = g; T.cdfree = nc;
             }
             T.dfree[T.ndfree++] = v->ex;
-            v->ex = v->hex; v->host = 1; T.dres[0]--; T.dres[2]++; moved++;
+            v->ex = v->hex; v->host = 1; T.dres[0]--; moved++;
+            if (T.full) T.dres[2]++;
         } else {   /* out of the tier: the engine's CPU path has it */
             if (T.nevict == T.cevict) {
                 int nc = T.cevict ? 2 * T.cevict : 64;
@@ -3354,6 +3366,35 @@ size_t vkt_take_back(size_t bytes) {
     fprintf(stderr, VKT_TAG " tier %s: %s of device memory back from the dense chain (%d more places for experts, %d on the "
             "device now)\n", T.engine, human((double)b, hb, sizeof hb), ex, T.dmax[0]);
     return b;
+#endif
+}
+
+/* vkt_lend: device memory the dense chain lends while it does not need it (a prompt chunk's buffers between prompts):
+ * what vkt_give_back took comes back first (vkt_take_back), the rest as places beyond the budget. Where the host pool
+ * holds experts, decode steps promote its hottest into the free places with their pool copy kept, so the next
+ * vkt_give_back drops those copies first and moves nothing. Before, the chunk's room held nothing between prompts:
+ * ~140 experts' worth on an RX 9060 XT (Inkling-2-Mini, 1536-row chunks), decode 35 -> 32 tok/s. */
+size_t vkt_lend(size_t bytes) {
+#ifdef VKT_NO_GIVE_BACK
+    (void)bytes; return 0;
+#else
+    if (!T.on || !bytes || T.d2 || T.dmax[2] <= 0 || !T.exp_bytes) return 0;
+    size_t got = vkt_take_back(bytes);
+    if (got >= bytes) return got;
+    const size_t per = T.h_exact ? T.h_max : T.exp_bytes;   /* a place at the largest form's room */
+    const int ex = (int)((bytes - got) / (per > T.exp_bytes ? per : T.exp_bytes));
+    if (ex < 1) return got;
+    const size_t b = (size_t)ex * T.exp_bytes;
+    pthread_mutex_lock(&T.mx);
+    T.dmax[0] += ex; T.max_resident += ex; T.budget += b; T.loan += ex;
+    pthread_mutex_unlock(&T.mx);
+    ColiVkPoolStats st; coli_vk_pool_stats(1, &st);
+    const uint64_t base = st.limit ? st.limit : st.total;
+    coli_vk_tier_pool_limit((size_t)(base + b));
+    char hb[32];
+    fprintf(stderr, VKT_TAG " tier %s: %s of device memory lent by the dense chain (%d more places, for copies of the host pool's "
+            "hottest experts; %d on the device now)\n", T.engine, human((double)b, hb, sizeof hb), ex, T.dmax[0]);
+    return got + b;
 #endif
 }
 
@@ -3832,7 +3873,7 @@ void vkt_dev_count(int layer, int S, int K, const int *idx) {
 }
 /* T.full: the promotions that landed into the slot table, at a frame's start (vk_dmoe.h)
  * where nothing reads the experts: the table read next has them. */
-void vkt_settle(void) { if (T.on && T.full) quiesce(); }
+void vkt_settle(void) { if (T.on && (T.full || T.loan > 0)) quiesce(); }
 int vkt_layers(void) { return T.on ? T.c.layers : 0; }
 static VSlot *g_old_slots;   /* the slot table of the tier shut down last (vkt_shutdown) */
 static uint32_t *g_old_routed, *g_old_seq;

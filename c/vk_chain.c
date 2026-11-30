@@ -178,7 +178,7 @@ typedef struct {
     VkcFrame fr[VKC_FRAMES];
     int cur;                          /* the open frame, -1 none */
     unsigned long long serial;        /* frames begun so far */
-    VkcPool pool[3];
+    VkcPool pool[4];   /* by pool_of(kind): VKC_DEV, VKC_UP, VKC_DOWN, VKC_SCRATCH */
     VkcBuf *dummy;
     size_t align;
     int gemm_rows;                    /* -1 the backend's rule, 0 never, else the rows */
@@ -255,6 +255,12 @@ static int pool_grow(VkcPool *P, uint64_t need) {
     }
     return 1;
 }
+static int pool_of(int kind) { return kind == VKC_SCRATCH ? 3 : kind; }
+/* the device-local memory the chain's pools hold from the driver (their blocks), the scratch pool's alone or all */
+size_t vkc_dev_pool_bytes(int scratch_only) {
+    if (!vkc_ready()) return 0;
+    return (size_t)KC.pool[3].p.total + (scratch_only ? 0 : (size_t)KC.pool[VKC_DEV].p.total);
+}
 static uint32_t memtype_of(int kind) {
     return kind == VKC_UP ? KC.core.memtype_host : kind == VKC_DOWN ? KC.core.memtype_cached : KC.core.memtype_dev;
 }
@@ -282,7 +288,7 @@ static int hyb_load(VkDevice dev) {
 static void zero_now(VkcBuf *b);
 
 VkcBuf *vkc_buf(size_t bytes, int kind) {
-    if (!vkc_ready() || kind < 0 || kind > 2) return NULL;
+    if (!vkc_ready() || kind < 0 || (kind > 2 && kind != VKC_SCRATCH)) return NULL;
     if (!bytes) bytes = 4;
     bytes = (bytes + 3) & ~(size_t)3;
     char why[160];
@@ -306,7 +312,7 @@ VkcBuf *vkc_buf(size_t bytes, int kind) {
     }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(KC.dev, b->buf, &req);
-    VkcPool *P = &KC.pool[kind];
+    VkcPool *P = &KC.pool[pool_of(kind)];
     uint64_t align = req.alignment > KC.align ? req.alignment : KC.align;
     if (!(req.memoryTypeBits & (1u << P->memtype)) ||
         (!vka_alloc(&P->p, req.size, align, &b->r) &&
@@ -335,7 +341,7 @@ static void buf_release(VkcBuf *b) {
         vkDestroyBuffer(KC.dev, b->buf, NULL); vkFreeMemory(KC.dev, b->mem, NULL);
         KC.st.dev_bytes -= b->bytes; free(b); return;
     }
-    VkcPool *P = &KC.pool[b->kind];
+    VkcPool *P = &KC.pool[pool_of(b->kind)];
     vkDestroyBuffer(KC.dev, b->buf, NULL);
     if (vka_free(&P->p, b->r)) {
         VkcBlock *e = P->p.b[b->r.block].user;
@@ -849,8 +855,8 @@ int vkc_init(void) {
             }
         }
     }
-    for (int k = 0; k < 3; k++) {
-        KC.pool[k].memtype = memtype_of(k);
+    for (int k = 0; k < 4; k++) {
+        KC.pool[k].memtype = memtype_of(k == 3 ? VKC_SCRATCH : k);
         KC.pool[k].mapped = memtype_host_visible(KC.pool[k].memtype);
         vka_pool_init(&KC.pool[k].p, coli_vk_block_bytes_dev(g_kd, VKC_BLOCK), 0);   /* smaller under COLI_VK_DEVICE_CAP_MB */
     }
@@ -3495,10 +3501,10 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     size_t imax = ((pairs + tm - 1) / tm + (size_t)E) * (size_t)(nob1 > nob0 ? nob1 : nob0);
     if (imax > 65535 * 16) return 0;
     uint64_t ta = coli_vk_block_table_addr(g_kd);
-    if (!vkc_reserve(&r->cnt, (size_t)3 * E * 4, VKC_DEV) || !vkc_reserve(&r->amap, pairs * 4, VKC_DEV) ||
-        !vkc_reserve(&r->items, (tall ? 4 : 2) * imax * 16, VKC_DEV) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
-        !vkc_reserve(&r->aux, 64, VKC_DEV) || !vkc_reserve(&r->hid, pairs * p->I * 4, VKC_DEV) ||
-        !vkc_reserve(&r->yk, pairs * p->D * 4, VKC_DEV) || (wide && !vkc_reserve(&r->x16, (size_t)p->S * p->D * 2, VKC_DEV))) return 0;
+    if (!vkc_reserve(&r->cnt, (size_t)3 * E * 4, VKC_DEV) || !vkc_reserve(&r->amap, pairs * 4, VKC_SCRATCH) ||
+        !vkc_reserve(&r->items, (tall ? 4 : 2) * imax * 16, VKC_SCRATCH) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
+        !vkc_reserve(&r->aux, 64, VKC_DEV) || !vkc_reserve(&r->hid, pairs * p->I * 4, VKC_SCRATCH) ||
+        !vkc_reserve(&r->yk, pairs * p->D * 4, VKC_SCRATCH) || (wide && !vkc_reserve(&r->x16, (size_t)p->S * p->D * 2, VKC_SCRATCH))) return 0;
     struct { int mode, S, K, E, D, I, t_off, imax, i_off, i_row, w_off, w_row, y_off, y_row; uint32_t tab_lo, tab_hi; int tm, bo1, bo0, tall; } pc =
         {0, p->S, p->K, E, p->D, p->I, p->t_off, (int)imax, p->i_off, p->i_row, p->w_off, p->w_row, p->y_off, p->y_row,
          (uint32_t)ta, (uint32_t)(ta >> 32), tm, bo1, bo0, tall};
@@ -4868,7 +4874,7 @@ void vkc_shutdown(void) {
     KC.tsem_g = KC.tsem_h = VK_NULL_HANDLE;
     if (KC.dummy) buf_release(KC.dummy);
     if (KC.adec_x) buf_release(KC.adec_x);
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < 4; k++) {
         VkaPool *P = &KC.pool[k].p;
         for (int b = 0; b < P->nb; b++) {
             if (!P->b[b].present) continue;

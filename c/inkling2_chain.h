@@ -75,6 +75,7 @@ typedef struct {
      * a slice at a time (cold_k, cold_v: cold_rows positions) for vkc_relattn_cold, merged by their log-sum-exps (lse) */
     uint8_t **ck, **cv; size_t cold_cap, *cold_sz; int *cold_hi, cold_rows, cold_said, stay_said;
     VkcBuf *cold_k, *cold_v, *lse;
+    size_t lent;                               /* the device memory lent to the expert tier between prompts (ink2c_lend) */
     int maxb, hmax, kvo_max, qo_max, ro_max, dyn_max;
     VkcBuf *prm;
     size_t *o_n1, *o_n2, *o_n3, *o_post, *o_qc, *o_rc, *o_relp, *o_cw[4], *o_aq, *o_mq, o_outq, o_final;
@@ -194,6 +195,7 @@ static size_t ink2c_kvrow_plan(int hd) {
  * the mirror is a ring of the newest that many and the rest streams from the host's cold store, a slice of
  * COLI_INK2_KV_COLD_ROWS (32768) positions a submission: at 1048576 positions int4 mirrors whole took 10.7 GiB of an RX
  * 9060 XT's 16, at 262144 2.7. */
+#define INK2C_LEND_ROWS 64   /* scratch past this many rows is a prompt's (ink2c_lend) */
 static int ink2c_kv_device(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("COLI_INK2_KV_DEVICE"); v = e && *e ? atoi(e) : 262144; if (v < 0) v = 0; }
@@ -349,6 +351,7 @@ static void ink2c_cold_unmap(uint8_t *p, size_t bytes) {
 }
 /* The chain's own device memory freed (the per-matrix path's copies of the dense matrices stay). */
 static void ink2c_kv_wait(int v);
+static void ink2c_recall(Ink2Chain *ch);
 static void ink2c_free_own(Model *m, Ink2Chain *ch) {
     ink2c_kv_wait(-1);
     if (vkc_ready()) vkc_finish();
@@ -367,6 +370,7 @@ static void ink2c_free_own(Model *m, Ink2Chain *ch) {
     vkc_free(ch->rings); ch->rings = NULL;
     vkc_free(ch->prm); ch->prm = NULL;
     ch->max_t = 0; ch->hostK = NULL; ch->dt = 0;
+    ink2c_recall(ch); ch->lent = 0;
     vkc_free(ch->cold_k); vkc_free(ch->cold_v); vkc_free(ch->lse); ch->cold_k = ch->cold_v = ch->lse = NULL;
     for (int v = 0; v < ch->NS && ch->ck; v++) {
         ink2c_cold_unmap(ch->ck[v], ch->cold_sz[v]); ink2c_cold_unmap(ch->cv[v], ch->cold_sz[v]);
@@ -494,26 +498,26 @@ static int ink2c_bufs(Ink2Chain *ch, Model *m, int rows) {
     Cfg *c = &m->c; size_t D = (size_t)c->hidden, E = (size_t)c->n_experts, r = (size_t)rows;
     ch->vs_off = (r * ch->kvo_max + 63) & ~(size_t)63;
     size_t dyn = ch->dyn_max > 0 ? (size_t)ch->dyn_max : 1;
-    return vkc_reserve(&ch->x, r * D * 4, VKC_DEV) && vkc_reserve(&ch->res, r * D * 4, VKC_DEV) &&
-           vkc_reserve(&ch->blk, r * ch->maxb * D * 4, VKC_DEV) && vkc_reserve(&ch->hq, r * D * 4, VKC_DEV) &&
-           vkc_reserve(&ch->hk, r * D * 4, VKC_DEV) && vkc_reserve(&ch->hv, r * D * 4, VKC_DEV) &&
-           vkc_reserve(&ch->nq, r * D * 4, VKC_DEV) && vkc_reserve(&ch->nk, r * D * 4, VKC_DEV) &&
-           vkc_reserve(&ch->nv, r * D * 4, VKC_DEV) && vkc_reserve(&ch->q, r * ch->qo_max * 4, VKC_DEV) &&
-           vkc_reserve(&ch->kvs, (ch->vs_off + r * ch->kvo_max) * 4, VKC_DEV) && vkc_reserve(&ch->r, r * ch->ro_max * 4, VKC_DEV) &&
-           vkc_reserve(&ch->gt, r * ch->qo_max * 4, VKC_DEV) && vkc_reserve(&ch->ctx, r * ch->qo_max * 4, VKC_DEV) &&
-           vkc_reserve(&ch->a, r * D * 4, VKC_DEV) && vkc_reserve(&ch->mo, r * D * 4, VKC_DEV) &&
-           vkc_reserve(&ch->dyn, r * dyn * 4, VKC_DEV) && vkc_reserve(&ch->ts, (2 * r + r * ch->hmax) * 4, VKC_DEV) &&
-           vkc_reserve(&ch->lg, r * E * 4, VKC_DEV) && vkc_reserve(&ch->fin, D * 4, VKC_DEV) &&
+    return vkc_reserve(&ch->x, r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->res, r * D * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->blk, r * ch->maxb * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->hq, r * D * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->hk, r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->hv, r * D * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->nq, r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->nk, r * D * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->nv, r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->q, r * ch->qo_max * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->kvs, (ch->vs_off + r * ch->kvo_max) * 4, VKC_SCRATCH) && vkc_reserve(&ch->r, r * ch->ro_max * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->gt, r * ch->qo_max * 4, VKC_SCRATCH) && vkc_reserve(&ch->ctx, r * ch->qo_max * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->a, r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->mo, r * D * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->dyn, r * dyn * 4, VKC_SCRATCH) && vkc_reserve(&ch->ts, (2 * r + r * ch->hmax) * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->lg, r * E * 4, VKC_SCRATCH) && vkc_reserve(&ch->fin, D * 4, VKC_DEV) &&
            vkc_reserve(&ch->h2d, r * D * 4, VKC_DOWN) && vkc_reserve(&ch->lgd, r * E * 4, VKC_DOWN) &&
            vkc_reserve(&ch->kvd, 2 * r * ch->kvo_max * 4, VKC_DOWN) && vkc_reserve(&ch->csd, (ch->csd_n ? ch->csd_n : 1) * 4, VKC_DOWN) &&
            vkc_reserve(&ch->outd, (size_t)c->unpad_vocab * 4, VKC_DOWN) && vkc_reserve(&ch->routed, r * D * 4, VKC_UP) &&
            (c->loop_p <= 1 ||
-            (vkc_reserve(&ch->xpre, r * D * 4, VKC_DEV) && vkc_reserve(&ch->xprev, r * D * 4, VKC_DEV) &&
-             vkc_reserve(&ch->pblk, r * ch->maxb * D * 4, VKC_DEV) && vkc_reserve(&ch->msg[0], r * D * 4, VKC_DEV) &&
-             vkc_reserve(&ch->msg[1], r * D * 4, VKC_DEV) && vkc_reserve(&ch->msg[2], r * D * 4, VKC_DEV) &&
-             vkc_reserve(&ch->msg[3], r * D * 4, VKC_DEV) && vkc_reserve(&ch->hn2, r * 2 * D * 4, VKC_DEV) &&
-             vkc_reserve(&ch->lz, r * (size_t)c->loop_r * 4, VKC_DEV) && vkc_reserve(&ch->lf, r * D * 4, VKC_DEV) &&
-             vkc_reserve(&ch->lgv, r * D * 4, VKC_DEV)));
+            (vkc_reserve(&ch->xpre, r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->xprev, r * D * 4, VKC_SCRATCH) &&
+             vkc_reserve(&ch->pblk, r * ch->maxb * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->msg[0], r * D * 4, VKC_SCRATCH) &&
+             vkc_reserve(&ch->msg[1], r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->msg[2], r * D * 4, VKC_SCRATCH) &&
+             vkc_reserve(&ch->msg[3], r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->hn2, r * 2 * D * 4, VKC_SCRATCH) &&
+             vkc_reserve(&ch->lz, r * (size_t)c->loop_r * 4, VKC_SCRATCH) && vkc_reserve(&ch->lf, r * D * 4, VKC_SCRATCH) &&
+             vkc_reserve(&ch->lgv, r * D * 4, VKC_SCRATCH)));
 }
 /* Prompt rows per chunk (vkc_chunk_rows): the scratch a row, and the routed experts' outputs. */
 static size_t ink2c_row_bytes(const Ink2Chain *ch, const Model *m) {   /* a prompt chunk's device bytes a row */
@@ -587,6 +591,7 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
     /* int4 mirrors grow only as far as the device holds them, after what the tier gives back: past that they stay a ring
      * of fewer positions and the rest streams from the cold store. Grown past the device's memory, the driver paged them
      * (a 275K-token prompt: 18.3 GiB asked of 16.3, the tier giving no more) */
+    if (grow && dt > ch->dt) ink2c_recall(ch);   /* the loan back before the mirrors take room */
     if (grow && dt > ch->dt && ch->kvh == 3) {
         const size_t margin = (size_t)256 << 20;
         int hdmax = 0;
@@ -677,11 +682,20 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
     ch->max_t = m->max_t; ch->hostK = m->K; ch->dt = t0 > 0 ? dt : 0;
     return 1;
 }
+/* the loan back from the tier before the chain allocates again: exactly what it lent (the driver's budget counts the
+ * tier's blocks late, so free memory read from it let the loan grow at every prompt: 2742 -> 2855 -> 2968 places) */
+static void ink2c_recall(Ink2Chain *ch) {
+    if (!ch->lent) return;
+    const size_t got = vkt_give_back(ch->lent);
+    ch->lent = got >= ch->lent ? 0 : ch->lent - got;
+}
 static int ink2c_scratch(Ink2Chain *ch, Model *m, int rows) {
     if (rows < ch->rows) rows = ch->rows;   /* the layout of the widest step so far: ch->rows is its stride */
+    if (rows > INK2C_LEND_ROWS && rows > ch->rows) ink2c_recall(ch);   /* a prompt's rows: the loan back first */
     if (rows > ch->rows) {   /* the room for the rows past the widest so far, from the expert tier where the device lacks it:
                               * past its memory the driver pages the device's buffers (2048-row chunks 12.9 s against 10.9) */
-        const size_t need = (size_t)(rows - ch->rows) * ink2c_row_bytes(ch, m) + ((size_t)256 << 20), av = vkc_dev_avail();
+        const size_t need = (size_t)(rows - ch->rows) * ink2c_row_bytes(ch, m) + ((size_t)(rows > INK2C_LEND_ROWS ? 256 : 16) << 20),
+                     av = vkc_dev_avail();
         if (av < need) vkt_give_back(need - av);
     }
     if (!ink2c_bufs(ch, m, rows)) return 0;
@@ -691,6 +705,34 @@ static int ink2c_scratch(Ink2Chain *ch, Model *m, int rows) {
         ch->host_routed = hr; ch->rows = rows;
     }
     return 1;
+}
+
+/* COLI_INK2_LEND=1 (off): at a decode step after a prompt, the prompt chunk's device buffers go (ink2c_bufs', the
+ * grouped GEMMs' rows, all in the VKC_SCRATCH pool so their blocks go back to the driver) and their room is lent to the
+ * expert tier (vkt_lend), which fills it with copies of its host pool's hottest experts (their pool copies kept); the
+ * next prompt takes exactly that back (ink2c_recall: the tier drops those copies first). RX 9060 XT, Inkling-2-Mini: a
+ * cold tier's decode 32 -> 37 tok/s (88% -> 95% of a step's experts on the device); served, once requests have warmed
+ * the tier, 99.6% are there already and decode is 41 tok/s either way, while a recall's 256 MiB blocks took 25-76 of
+ * the tier's own residents to the host pool, read again from disk. So it stays off. */
+static int ink2c_lend_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_INK2_LEND"); on = e && *e == '1'; }
+    return on;
+}
+static void ink2c_lend(Ink2Chain *ch, Model *m) {
+    if (!ink2c_lend_on() || ch->rows <= INK2C_LEND_ROWS) return;
+    ink2c_kv_wait(-1);
+    if (!vkc_finish()) return;
+    const size_t held = vkc_dev_pool_bytes(1);
+    VkcBuf **dev[] = {&ch->x, &ch->res, &ch->blk, &ch->hq, &ch->hk, &ch->hv, &ch->nq, &ch->nk, &ch->nv, &ch->q, &ch->kvs, &ch->r,
+                      &ch->gt, &ch->ctx, &ch->a, &ch->mo, &ch->dyn, &ch->ts, &ch->lg, &ch->xpre, &ch->xprev, &ch->pblk, &ch->msg[0],
+                      &ch->msg[1], &ch->msg[2], &ch->msg[3], &ch->hn2, &ch->lz, &ch->lf, &ch->lgv, &ch->lse, &ch->dm.y};
+    for (size_t k = 0; k < sizeof dev / sizeof dev[0]; k++) { vkc_free(*dev[k]); *dev[k] = NULL; }
+    vkc_moe_rows_free(&ch->dm.rows);
+    ch->rows = 0;   /* the next step's scratch at its own rows (the host's buffers keep theirs) */
+    /* what the scratch pool gave the driver back (its blocks, exact: the driver's budget counts a freed block later) */
+    const size_t now = vkc_dev_pool_bytes(1), freed = held > now ? held - now : 0, margin = (size_t)128 << 20;
+    if (freed > margin) ch->lent += vkt_lend(freed - margin);
 }
 
 /* ---- state between the host and the device (inkling_chain.h's, for Inkling-2) ---- */
@@ -843,7 +885,7 @@ static int ink2c_cold_ready(Ink2Chain *ch, Model *m, int v, int upto) {
         if (!ch->cold_v) return 0;
         ch->cold_cap = (size_t)ink_ctx_max() + 8;
     }
-    if (!vkc_reserve(&ch->lse, (size_t)ch->rows * ch->hmax * 4, VKC_DEV)) return 0;
+    if (!vkc_reserve(&ch->lse, (size_t)ch->rows * ch->hmax * 4, VKC_SCRATCH)) return 0;
     if (!ch->ck[v]) {
         ch->cold_sz[v] = ink2c_cold_bytes(ch, KV, hd);
         ch->ck[v] = ink2c_cold_map(ch->cold_sz[v]); ch->cv[v] = ch->ck[v] ? ink2c_cold_map(ch->cold_sz[v]) : NULL;
@@ -1100,6 +1142,7 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
     Ink2Chain *ch = ink2c_setup(m);
     if (!ch || ch->failed) return 0;
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, blkn = c->res_block > 0 ? c->res_block : 1;
+    if (S <= VKC_DMOE_ROWS) ink2c_lend(ch, m);   /* a decode step: a prompt's buffers to the tier until the next */
     int mirror_ok = ink2c_mirror(ch, m, pos_base + S);
     for (int i = 0; i < ch->NS; i++) if (ch->cold_hi[i] > pos_base) ch->cold_hi[i] = pos_base;   /* this forward writes them again */
     int CH = mirror_ok ? ink2c_chunk_rows(ch, m) : 1, rows = S < CH ? S : CH;
