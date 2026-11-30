@@ -926,18 +926,19 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     /* the three kernels: chain_relattn_coop3.comp (a subgroup's rows; d_rel <= 16, subgroups of 64),
      * chain_relattn_coop2.comp (one pass; d_rel <= 16) and chain_relattn_coop.comp (two) */
     if (S >= 64 && dr <= 32 && (hd == 64 || hd == 128))
-        for (int kk = 3; kk >= 1; kk--) {
+        for (int kk = 4; kk >= 1; kk--) {   /* 4: chain_relattn_coop4.comp (a KV head's three heads a workgroup) */
             vkc_relattn_coop(1);
-            const int w3 = vkc_relattn_coop3(kk == 3), w2 = vkc_relattn_coop2(kk >= 2);
+            const int w4 = vkc_relattn_gqa(kk == 4), w3 = vkc_relattn_coop3(kk >= 3), w2 = vkc_relattn_coop2(kk >= 2);
             VkcStats c0; vkc_stats(&c0);
             vkc_begin(); int okc = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
             VkcStats c1; vkc_stats(&c1);
-            vkc_relattn_coop2(w2); vkc_relattn_coop3(w3);
+            vkc_relattn_coop2(w2); vkc_relattn_coop3(w3); vkc_relattn_gqa(w4);
             vkc_relattn_coop(0);
-            const int ran3 = c1.relattn_coop3 > c0.relattn_coop3, ran2 = c1.relattn_coop2 > c0.relattn_coop2;
-            if ((kk == 3 && !ran3) || (kk == 2 && !ran2)) continue;   /* d_rel past 16, or no pipeline: the next kernel */
+            const int ran4 = c1.relattn_gqa > c0.relattn_gqa, ran3 = c1.relattn_coop3 > c0.relattn_coop3,
+                      ran2 = c1.relattn_coop2 > c0.relattn_coop2;
+            if ((kk == 4 && !ran4) || (kk == 3 && !ran3) || (kk == 2 && !ran2)) continue;   /* not its case or no pipeline */
             if (c1.relattn_coop > c0.relattn_coop) {
-                const char *nm = ran3 ? "3" : ran2 ? "2" : "";
+                const char *nm = ran4 ? "4" : ran3 ? "3" : ran2 ? "2" : "";
                 double ec = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
                 CHECK(okc && ec < 5e-3, "relattn coop%s S %d pos %d window %d hd %d heads %d/%d: err %.2e", nm, S,
                       pos_base, window, hd, H, KVH, ec);

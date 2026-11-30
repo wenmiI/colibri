@@ -3646,10 +3646,11 @@ static int g_relattn_kv16;   /* vkc_relattn_kv16: the rings' K and V float16 */
 static int g_relattn_kv8;    /* vkc_relattn_kv8: int8 with a scale a row (before kv16 where both are set) */
 static int g_relattn_kv4;    /* vkc_relattn_kv4: int4 with a scale a group of 32 (before kv8 and kv16) */
 /* chain_relattn_coop.comp (vkc_relattn's prompt rows on the matrix units): a pipeline per (hd 64 or 128, the ring's form) */
-static struct { VkShaderModule mod; VkPipeline pipe[2][4]; int tried, ptried[2][4]; } g_kcoop[2], g_kcoop2[2], g_kcoop3[2];
+static struct { VkShaderModule mod; VkPipeline pipe[2][4]; int tried, ptried[2][4]; } g_kcoop[2], g_kcoop2[2], g_kcoop3[2], g_kcoop4[2];
 #define KCOOP (g_kcoop[g_kd])
 #define KCOOP2 (g_kcoop2[g_kd])
 #define KCOOP3 (g_kcoop3[g_kd])
+#define KCOOP4 (g_kcoop4[g_kd])
 /* chain_relattn_dec.comp (vkc_relattn's split decode): a pipeline per (G, the ring's form) */
 static struct { VkShaderModule mod; VkPipeline pipe[4][4][8]; int tried, ptried[4][4][8]; } g_kdec[2];
 #define KDEC (g_kdec[g_kd])
@@ -3829,6 +3830,9 @@ static void kx_shutdown(void) {
     for (int k = 0; k < 2; k++) for (int f = 0; f < 4; f++) if (KCOOP3.pipe[k][f]) vkDestroyPipeline(KC.dev, KCOOP3.pipe[k][f], NULL);
     if (KCOOP3.mod) vkDestroyShaderModule(KC.dev, KCOOP3.mod, NULL);
     memset(&KCOOP3, 0, sizeof KCOOP3);
+    for (int k = 0; k < 2; k++) for (int f = 0; f < 4; f++) if (KCOOP4.pipe[k][f]) vkDestroyPipeline(KC.dev, KCOOP4.pipe[k][f], NULL);
+    if (KCOOP4.mod) vkDestroyShaderModule(KC.dev, KCOOP4.mod, NULL);
+    memset(&KCOOP4, 0, sizeof KCOOP4);
     memset(&KCOOP, 0, sizeof KCOOP);
     if (KDEC.mod) vkDestroyShaderModule(KC.dev, KDEC.mod, NULL);
     memset(&KDEC, 0, sizeof KDEC);
@@ -4090,6 +4094,39 @@ static VkPipeline kcoop3_pipe(int hd, int kvf) {
     if (chain_pipe(&ci, &KCOOP3.pipe[k][kvf]) != VK_SUCCESS) KCOOP3.pipe[k][kvf] = VK_NULL_HANDLE;
     return KCOOP3.pipe[k][kvf];
 }
+/* COLI_VK_RELATTN_GQA (on; =0 off): before chain_relattn_coop3.comp, chain_relattn_coop4.comp where a KV head has three
+ * heads: one workgroup takes all three for 32 rows, so a block's K and V are staged once for 96 rows of heads, not 64
+ * (subgroups of 64, d_rel 16 at most). RX 9060 XT, Inkling-2-Mini: see docs/ENVIRONMENT.md */
+static int g_relattn_gqa = -1;
+int vkc_relattn_gqa(int on) {
+    if (g_relattn_gqa < 0) { const char *e = getenv("COLI_VK_RELATTN_GQA"); g_relattn_gqa = !(e && *e == '0'); }
+    int was = g_relattn_gqa;
+    if (on >= 0) g_relattn_gqa = on;
+    return was;
+}
+static VkPipeline kcoop4_pipe(int hd, int kvf) {
+    const int k = hd == 128, sg = KC.core.coop_sg;
+    if ((hd != 64 && hd != 128) || kvf < 0 || kvf > 3 || sg != 64 || !vkc_ready()) return VK_NULL_HANDLE;
+    if (KCOOP4.pipe[k][kvf] || KCOOP4.ptried[k][kvf]) return KCOOP4.pipe[k][kvf];
+    KCOOP4.ptried[k][kvf] = 1;
+    if (kc_shared_limit() < 56 * 1024) return VK_NULL_HANDLE;
+    if (!KCOOP4.tried) { KCOOP4.tried = 1; KCOOP4.mod = load_module(KC.core.spv_path, "chain_relattn_coop4.spv"); }
+    if (!KCOOP4.mod) return VK_NULL_HANDLE;
+    int32_t sv[4] = {hd, sg, kvf, 16};
+    VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    VkSpecializationInfo si = {4, me, sizeof sv, sv};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
+        .requiredSubgroupSize = (uint32_t)sg};
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &rss,
+                  .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = KCOOP4.mod, .pName = "main",
+                  .pSpecializationInfo = &si}, .layout = KC.pl};
+    host_first();
+    if (chain_pipe(&ci, &KCOOP4.pipe[k][kvf]) != VK_SUCCESS) KCOOP4.pipe[k][kvf] = VK_NULL_HANDLE;
+    return KCOOP4.pipe[k][kvf];
+}
 static VkPipeline kcoop2_pipe(int hd, int kvf) {
     const int k = hd == 128, sg = KC.core.coop_sg;
     if ((hd != 64 && hd != 128) || kvf < 0 || kvf > 3 || (sg != 32 && sg != 64) || !vkc_ready()) return VK_NULL_HANDLE;
@@ -4178,8 +4215,13 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
     {
         const int kvf = g_relattn_kv4 ? 3 : g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
         const int al = kvf >= 2 ? !p->k_off && !p->v_off : kvf == 1 ? p->k_off % 2 == 0 && p->v_off % 2 == 0 : 1;
-        VkPipeline cp = S >= 64 && p->d_rel <= 16 && al && vkc_relattn_coop(-1) && vkc_relattn_coop3(-1) ? kcoop3_pipe(p->hd, kvf) : VK_NULL_HANDLE;
-        if (cp) KC.st.relattn_coop3++;
+        /* rows a workgroup: 32 of each of a KV head's three heads (coop4), else 64 of a head */
+        VkPipeline cp = S >= 64 && p->d_rel <= 16 && al && p->KVH * 3 == p->H && vkc_relattn_coop(-1) && vkc_relattn_coop3(-1) &&
+                        vkc_relattn_gqa(-1) ? kcoop4_pipe(p->hd, kvf) : VK_NULL_HANDLE;
+        const int gqa = cp != VK_NULL_HANDLE;
+        if (cp) KC.st.relattn_gqa++;
+        if (!cp) cp = S >= 64 && p->d_rel <= 16 && al && vkc_relattn_coop(-1) && vkc_relattn_coop3(-1) ? kcoop3_pipe(p->hd, kvf) : VK_NULL_HANDLE;
+        if (cp && !gqa) KC.st.relattn_coop3++;
         if (!cp) {
             cp = S >= 64 && p->d_rel <= 16 && al && vkc_relattn_coop(-1) && vkc_relattn_coop2(-1) ? kcoop2_pipe(p->hd, kvf) : VK_NULL_HANDLE;
             if (cp) KC.st.relattn_coop2++;
@@ -4193,7 +4235,8 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
                 x.a.q_off += r0 * p->q_row; x.a.o_off += r0 * p->o_row; x.a.r_off += r0 * p->r_row; x.a.tau_off += r0;
                 if (p->has_sink) x.a.sink_off += r0 * p->H;
                 if (r0 && !attn_slice_next()) return 0;
-                ok = record(cp, bd, 8, &x, sizeof x, (uint32_t)((x.a.S + 63) / 64), (uint32_t)p->H, 1);
+                ok = gqa ? record(cp, bd, 8, &x, sizeof x, (uint32_t)((x.a.S + 31) / 32), (uint32_t)p->KVH, 1)
+                         : record(cp, bd, 8, &x, sizeof x, (uint32_t)((x.a.S + 63) / 64), (uint32_t)p->H, 1);
                 KC.st.relattn_coop += ok;
             }
             return ok;
