@@ -247,7 +247,9 @@ static Ink2Chain *ink2c_new(Model *m) {
 }
 
 /* The chain's own device memory freed (the per-matrix path's copies of the dense matrices stay). */
+static void ink2c_kv_wait(int v);
 static void ink2c_free_own(Model *m, Ink2Chain *ch) {
+    ink2c_kv_wait(-1);
     if (vkc_ready()) vkc_finish();
     for (int i = 0; i < m->c.n_layers; i++) {
         ColiVkTensor **own[] = {&ch->t_sink[i], &ch->t_router[i], &ch->t_wp[0][i], &ch->t_wp[1][i]};
@@ -487,8 +489,10 @@ static void ink2c_cpu_step(Model *m, int pos_base, int S) {
         if (pos_base + S > ch->dhi[i]) ch->dhi[i] = pos_base + S;
     }
 }
+static void ink2c_kv_wait(int v);
 static int ink2c_push_state(Ink2Chain *ch, Model *m) {
     Cfg *c = &m->c; int ok = 1;
+    for (int i = 0; i < ch->NS; i++) if (ch->dlo[i] < ch->dhi[i]) { ink2c_kv_wait(-1); break; }   /* the host's rows it reads */
     if (ch->cs_where == INK2C_HOST) {
         if (ch->host_zero) ok = !ch->csd_n || vkc_zero(ch->rings, 0, ch->csd_n);
         else for (int i = 0; i < ch->NS && ok; i++) for (int b = 0; b < 4 && ok; b++) {
@@ -657,6 +661,55 @@ static void ink2c_kv_down(Ink2Chain *ch, Model *m, int v, int n, int pb, const f
         memcpy(m->V[v] + dst, vv + src, hd * sizeof(float));
     }
 }
+/* ---- the K/V rows' way back to the host off the frames' path ----
+ * A prompt chunk's layer steps leave their K/V rows in kvl's region of each state layer; the host's copy (m->K,
+ * m->V: what the prefix store saves and the host's own steps read) took them after the chunk, while the device
+ * stood idle (RX 9060 XT, Inkling-2-Mini: ~8 MB a pass, 48 passes a 1024-row chunk, about a third of the host's
+ * time in a prompt). A worker thread copies them while the next chunk runs: a layer step waits for its region's
+ * copy before it is recorded (the device writes the region again then), the host's own readers of the rows wait for
+ * theirs, and ink2c_forward for all before it returns. INK2_CHAIN_KV_ASYNC=0: in line, as before. */
+typedef struct { Ink2Chain *ch; Model *m; int v, n, pb; const float *kv; size_t vstride; } Ink2KvJob;
+#define INK2C_KVQ (4 * MAXL)
+static struct {
+    pthread_t th; pthread_mutex_t mx; pthread_cond_t cv, done;
+    Ink2KvJob q[INK2C_KVQ]; unsigned head, tail;
+    int pending[MAXL], state;   /* state 0 not started, 1 on, -1 off */
+} g_ink2kv = {.mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
+static void *ink2c_kvw_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_ink2kv.mx);
+    for (;;) {
+        while (g_ink2kv.head == g_ink2kv.tail) pthread_cond_wait(&g_ink2kv.cv, &g_ink2kv.mx);
+        Ink2KvJob j = g_ink2kv.q[g_ink2kv.head % INK2C_KVQ];
+        pthread_mutex_unlock(&g_ink2kv.mx);
+        ink2c_kv_down(j.ch, j.m, j.v, j.n, j.pb, j.kv, j.vstride);
+        pthread_mutex_lock(&g_ink2kv.mx);
+        g_ink2kv.head++; g_ink2kv.pending[j.v]--;
+        pthread_cond_broadcast(&g_ink2kv.done);
+    }
+    return NULL;
+}
+static void ink2c_kv_post(Ink2Chain *ch, Model *m, int v, int n, int pb, const float *kv, size_t vstride) {
+    if (g_ink2kv.state == 0) {
+        const char *e = getenv("INK2_CHAIN_KV_ASYNC");
+        g_ink2kv.state = (e && *e == '0') || pthread_create(&g_ink2kv.th, NULL, ink2c_kvw_main, NULL) ? -1 : 1;
+        if (g_ink2kv.state > 0) pthread_detach(g_ink2kv.th);
+    }
+    if (g_ink2kv.state < 0 || v < 0 || v >= MAXL) { ink2c_kv_down(ch, m, v, n, pb, kv, vstride); return; }
+    pthread_mutex_lock(&g_ink2kv.mx);
+    while (g_ink2kv.tail - g_ink2kv.head >= INK2C_KVQ) pthread_cond_wait(&g_ink2kv.done, &g_ink2kv.mx);
+    g_ink2kv.q[g_ink2kv.tail % INK2C_KVQ] = (Ink2KvJob){ch, m, v, n, pb, kv, vstride};
+    g_ink2kv.tail++; g_ink2kv.pending[v]++;
+    pthread_cond_signal(&g_ink2kv.cv);
+    pthread_mutex_unlock(&g_ink2kv.mx);
+}
+/* state layer v's rows on the host (v < 0: every layer's) */
+static void ink2c_kv_wait(int v) {
+    if (g_ink2kv.state <= 0) return;
+    pthread_mutex_lock(&g_ink2kv.mx);
+    while (v < 0 ? g_ink2kv.head != g_ink2kv.tail : g_ink2kv.pending[v] > 0) pthread_cond_wait(&g_ink2kv.done, &g_ink2kv.mx);
+    pthread_mutex_unlock(&g_ink2kv.mx);
+}
 /* the MoE output of layer i, state layer v (the host's routed sum) joining the stream: x = res + sconv(mo) */
 static int ink2c_join(Ink2Chain *ch, Model *m, int i, int v, int n, VkcBuf *routed) {
     Cfg *c = &m->c; int D = c->hidden;
@@ -729,7 +782,7 @@ static int ink2c_dmoe_on(Ink2Chain *ch, Model *m, int i) {
 static void ink2c_dmoe_done(Ink2Chain *ch, Model *m, int i, int v, int n, int pb) {
     const int K = m->c.topk;
     const size_t reg = (size_t)2 * ch->kvl_rows * ch->kvo_max;
-    ink2c_kv_down(ch, m, v, n, pb, (const float *)vkc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
+    ink2c_kv_post(ch, m, v, n, pb, (const float *)vkc_ptr(ch->kvl) + (size_t)v * reg, reg / 2);
     const int *ids = vkc_dmoe_ids(&ch->dm, i);
     m->ereq += (uint64_t)n * K; m->euse += (uint64_t)n * K;
     for (int j = 0; j < n * K; j++) {
@@ -775,7 +828,7 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
     if (ch->vrows && (!g_ink2mc || S != ch->vrows || rows != S || !vkc_reserve(&ch->outd, (size_t)S * c->unpad_vocab * 4, VKC_DOWN) ||
                       !vkc_reserve(&ch->fin, (size_t)S * D * 4, VKC_DEV))) { free(xfin); free(dq); return 0; }
     for (int c0 = 0; c0 < S; c0 += rows) {
-        if (coli_prompt_break()) { free(xfin); free(dq); return 0; }
+        if (coli_prompt_break()) { ink2c_kv_wait(-1); free(xfin); free(dq); return 0; }
         int n = S - c0 < rows ? S - c0 : rows, pb = pos_base + c0, R = ch->rows;
         if (!vkc_begin() || !vkc_write(ch->x, 0, xh + (size_t)c0 * D, (size_t)n * D * sizeof(float)) ||
             !ink2c_push_state(ch, m) || (ch->vrows && !ink2mc_save(m, pb, n)) || (g_ink2mc && !ink2mc_begin(m, pb, n))) goto lost;
@@ -849,8 +902,10 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
             ok = ok && ink2c_norm(iq, ch->prm, ch->o_n1[i], ch->nq, n, D, c->eps);
             if (sep) ok = ok && ink2c_norm(ik, ch->prm, local ? ch->o_n1[i] : ch->o_n2[i], ch->nk, n, D, c->eps) &&
                               ink2c_norm(iv, ch->prm, local ? ch->o_n1[i] : ch->o_n3[i], ch->nv, n, D, c->eps);
-            {   /* the step's K/V rows: kvd for the host's step after this frame, kvl's region when the frame goes on */
+            {   /* the step's K/V rows: kvd for the host's step after this frame, kvl's region when the frame goes on
+                 * (its last chunk's rows on their way to the host first) */
                 const size_t reg = (size_t)2 * ch->kvl_rows * ch->kvo_max;
+                if (dl) ink2c_kv_wait(v);
                 ok = ok && (dl ? ink2c_attention(ch, m, i, v, sep, n, pb, ch->kvl, (size_t)v * reg, reg / 2)
                                : ink2c_attention(ch, m, i, v, sep, n, pb, ch->kvd, 0, (size_t)R * ch->kvo_max)) &&
                      ink2c_sconv(ch, ch->a, 0, n, D, 2, i, v, c);
@@ -892,6 +947,7 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
             if (!ok) break;
             for (int k = 0; k < ndq; k++) ink2c_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb);
             ndq = 0;
+            ink2c_kv_wait(v);
             ink2c_kv_down(ch, m, v, n, pb, (const float *)vkc_ptr(ch->kvd), (size_t)ch->rows * ch->kvo_max);
             double t1 = now_s();
             moe_ex(m, l, i, (float *)vkc_ptr(ch->h2d), n, ch->host_routed, (const float *)vkc_ptr(ch->lgd), NULL);
@@ -939,9 +995,11 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
     if (want_x) { memcpy(xh, xfin, (size_t)S * D * sizeof(float)); free(xfin); }
     free(dq);
     vkc_relattn_part(NULL);
+    ink2c_kv_wait(-1);   /* the host's rows whole when the forward is done */
     ch->forwards++;
     return 1;
 lost:   /* a frame failed: the device is gone (or would not take a command); the CPU takes over */
+    ink2c_kv_wait(-1);
     vkc_frame_failed("inkling2", pos_base, S);   /* the device lost only when it said so (#2793) */
     free(xfin); free(dq);
     vkc_relattn_part(NULL);

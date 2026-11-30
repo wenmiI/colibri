@@ -705,6 +705,7 @@ static const ColiEnvVar coli_env_table[] = {
     {"IDOT",                             CE_INT   , CE_COLIBRI | CE_INKLING | CE_OLMOE | CE_QWEN    , 0             , NULL},
     {"IDOT_GS",                          CE_STR   , CE_COLIBRI                                      , 0             , NULL},
     {"INK2_CC_GRAPH",                    CE_BOOL  , CE_INKLING                                      , 0             , NULL},
+    {"INK2_CHAIN_KV_ASYNC",            CE_BOOL  , CE_INKLING                                      , 0             , NULL},
     {"INK2_CHAIN_PROMPT_MOE",            CE_BOOL  , CE_INKLING                                      , 0             , NULL},
     {"INK2_DECODE_BENCH",                CE_INT   , CE_INKLING                                      , 0             , NULL},
     {"INK2_METAL",                       CE_BOOL  , CE_INKLING                                      , 0             , NULL},
