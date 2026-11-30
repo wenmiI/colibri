@@ -53,15 +53,20 @@ float glu(float g, float u) {
     return (g / (1.0 + exp(-g))) * u;
 }
 
+#ifdef TALL
+#define TM 128u                // rows an item: the tall item (NVFP4 only), an expert's rows by 128 (vk_chain.c)
+#else
 #define TM 64u
+#endif
 #define NR 128u                // decoded rows an item
+#define NRB (TM / 64u)         // the down pass's subgroups: blocks of 4 rows tiles
 #ifdef GATE_UP
 #define BO 64u
 #else
 #define BO 128u
 #endif
 #define TK 64u
-const uint NC = 32u * SGS / 256u;   // accumulator tiles a subgroup: 4 at subgroups of 32, 8 at 64
+const uint NC = (TM / 16u) * 8u * SGS / 256u;   // accumulator tiles a subgroup: 4 at subgroups of 32, 8 at 64 (TALL 8, 16)
 #ifdef GATE_UP
 const uint QT = 2u, RT = NC / 2u;   // a subgroup's decoded tiles (gate, up) and rows tiles
 #else
@@ -80,7 +85,7 @@ shared float spatch[8u * 256u];    // a subgroup's tile on its way out (up to 8 
 // on two (48 KB: half the workgroups a core): RX 9060 XT, a layer of Inkling-2-Mini's experts, 1024 rows
 // 6.3 / 7.0 -> 5.9 ms, 2048 10.1 / 11.6 -> 9.6
 shared uvec4 nw[2u * 512u];
-shared uvec4 nx[2u * 256u];
+shared uvec4 nx[2u * TM * 4u];
 shared float bs_kvt[16];
 shared uint bs_grid[2048];
 shared uint bs_ks[128];
@@ -164,7 +169,7 @@ void main() {
 #ifdef GATE_UP
     uint rt0 = (sgi / 4u) * RT, dq0 = sgi % 4u, dqs = 4u;   // dq(qq) = dq0 + qq * dqs: the gate tile, its up tile
 #else
-    uint rt0 = 0u, dq0 = sgi * QT, dqs = 1u;
+    uint rt0 = (sgi % NRB) * 4u, dq0 = (sgi / NRB) * QT, dqs = 1u;
 #endif
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[NC];
     [[unroll]] for (uint j = 0u; j < NC; j++) acc[j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -189,21 +194,25 @@ void main() {
         // 2 (st & 1) + h of block st / 2 for its row, and moves one uvec4 of the inputs (row e / 4 of the
         // item, 8 halves at (e % 4) * 8)
         uint h = tid & 1u, wb = o * rowWords, ns = K / 32u, hw0, hw1, hw2;
-        uvec4 hx;
-        uint rr = tid / 4u, k = (tid % 4u) * 8u;
-        bool hok = s0 + rr < S;
-        uint xr = xoff + s0 + min(rr, S - 1u - s0);
+#define XN (TM / 64u)   // the inputs' uvec4s a thread a half step
+        uvec4 hx[XN]; bool hok[XN]; uint hxi[XN], hxs[XN];
+        [[unroll]] for (uint j = 0u; j < XN; j++) {
+            uint rr = (tid + 256u * j) / 4u, k = (tid % 4u) * 8u;
+            hok[j] = s0 + rr < S;
+            uint xr = xoff + s0 + min(rr, S - 1u - s0);
 #ifdef GATE_UP
-        if (p.kgat > 0) xr = uint(amap[xr]) / uint(p.kgat);
+            if (p.kgat > 0) xr = uint(amap[xr]) / uint(p.kgat);
 #endif
-        uint hxi = (xr * K + k) / 8u, hxs = ((rr >> 4u) * 2u + (k >> 4u)) * 32u + (rr & 15u) * 2u + ((k & 15u) >> 3u);
+            hxi[j] = (xr * K + k) / 8u; hxs[j] = ((rr >> 4u) * 2u + (k >> 4u)) * 32u + (rr & 15u) * 2u + ((k & 15u) >> 3u);
+        }
         uint hws = ((r >> 4u) * 2u + h) * 32u + (r & 15u) * 2u;
 #define H_LOAD(st_) { uint b_ = wb + ((st_) >> 1u) * 9u, g_ = 2u * ((st_) & 1u) + h; hw0 = (g_bw.v[b_] >> (8u * g_)) & 255u; \
-        hw1 = g_bw.v[b_ + 1u + 2u * g_]; hw2 = g_bw.v[b_ + 2u + 2u * g_]; hx = hok ? x16[hxi + (st_) * 4u] : uvec4(0u); }
+        hw1 = g_bw.v[b_ + 1u + 2u * g_]; hw2 = g_bw.v[b_ + 2u + 2u * g_]; \
+        [[unroll]] for (uint j_ = 0u; j_ < XN; j_++) hx[j_] = hok[j_] ? x16[hxi[j_] + (st_) * 4u] : uvec4(0u); }
 #define H_STORE(nb) { f16vec2 d_ = f16vec2(float16_t(2.0 * bs_ue4m3_half(hw0))); uint at_ = (nb) * 512u + hws; \
         nw[at_] = uvec4(nv4(hw1 & 0x0F0F0F0Fu, d_), nv4(hw2 & 0x0F0F0F0Fu, d_)); \
         nw[at_ + 1u] = uvec4(nv4((hw1 >> 4) & 0x0F0F0F0Fu, d_), nv4((hw2 >> 4) & 0x0F0F0F0Fu, d_)); \
-        nx[(nb) * 256u + hxs] = hx; }
+        [[unroll]] for (uint j_ = 0u; j_ < XN; j_++) nx[(nb) * TM * 4u + hxs[j_]] = hx[j_]; }
         H_LOAD(0u)
         H_STORE(0u)
         if (ns > 1u) H_LOAD(1u)
@@ -217,10 +226,12 @@ void main() {
                 H_STORE(cb ^ 1u)
                 if (st + 2u < ns) H_LOAD(st + 2u)
             }
-            MMA_STEPK(nw, cb * 512u, 32u, 2u, nx, cb * 256u, 2u)
+            MMA_STEPK(nw, cb * 512u, 32u, 2u, nx, cb * TM * 4u, 2u)
             barrier();
         }
-    } else {
+    }
+#ifndef TALL
+    else {
         for (uint k0 = 0u; k0 < K; k0 += TK) {
             barrier();   // the last step is read (and, the first time, the tables are in)
             g_k0 = k0 / 4u;
@@ -230,6 +241,7 @@ void main() {
             MMA_STEP(sw2, 0u, 64u, 4u, sx, 0u)
         }
     }
+#endif
 
     uint lane = gl_SubgroupInvocationID, sgsz = gl_SubgroupSize;
 #ifdef GATE_UP

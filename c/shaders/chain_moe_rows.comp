@@ -45,6 +45,7 @@ layout(push_constant) uniform P {
     uint tab_lo, tab_hi;           // blockdec_table.h's table, by address
     int tm, bo1, bo0;              // mode 1: rows a tile, outputs a block of each pass (32, 32, 64:
                                    // qmatmul_grp*_bd.comp's; 64, 64, 128: qmatmul_grp*_bdcw.comp's)
+    int tall;                      // mode 1: an expert's rows by 2 tm first, the tall items (qmatmul_grp*_bdcw_t.comp)
 } p;
 
 #define ENT 32u
@@ -86,9 +87,14 @@ void main() {
         return;
     }
     // mode 1: one workgroup; a thread takes experts tid, tid + 256, ...
-    uint TM = uint(p.tm), nob1 = (uint(p.I) + uint(p.bo1) - 1u) / uint(p.bo1), nob0 = (uint(p.D) + uint(p.bo0) - 1u) / uint(p.bo0);
-    uint rows_mine = 0u, items_mine = 0u;
-    for (uint e = tid; e < E; e += 256u) { uint c = cnt[e]; rows_mine += c; items_mine += (c + TM - 1u) / TM; }
+    // with p.tall an expert's first rows go in tall tiles of TT = 2 TM (floor(c / TT) of them), the rest in tiles of TM
+    uint TM = uint(p.tm), TT = p.tall != 0 ? 2u * TM : 0u, nob1 = (uint(p.I) + uint(p.bo1) - 1u) / uint(p.bo1),
+         nob0 = (uint(p.D) + uint(p.bo0) - 1u) / uint(p.bo0);
+    uint rows_mine = 0u, items_mine = 0u, talls_mine = 0u;
+    for (uint e = tid; e < E; e += 256u) {
+        uint c = cnt[e], n2 = TT > 0u ? c / TT : 0u;
+        rows_mine += c; items_mine += (c - n2 * TT + TM - 1u) / TM; talls_mine += n2;
+    }
     // the experts' rows and tiles before this thread's first: a scan over the threads, then
     // within the thread in expert order
     sh_n[tid] = rows_mine;
@@ -110,9 +116,19 @@ void main() {
         barrier();
     }
     uint tbase = sh_n[tid] - items_mine, tiles = sh_n[255];
+    barrier();
+    sh_n[tid] = talls_mine;
+    barrier();
+    for (uint d = 1u; d < 256u; d <<= 1u) {
+        uint v = tid >= d ? sh_n[tid - d] : 0u;
+        barrier();
+        sh_n[tid] += v;
+        barrier();
+    }
+    uint tbase2 = sh_n[tid] - talls_mine, tiles2 = sh_n[255];
     uint tabw = uint(p.t_off) * ENT;
     for (uint e = tid; e < E; e += 256u) {
-        uint c = cnt[e], nt = (c + TM - 1u) / TM, eb = tabw + e * ENT;
+        uint c = cnt[e], n2 = TT > 0u ? c / TT : 0u, nt = (c - n2 * TT + TM - 1u) / TM, eb = tabw + e * ENT, r2 = n2 * TT;
         cnt[E + e] = rbase; cnt[2u * E + e] = rbase;
         // the two passes' entries: pass 1 gate (and up), pass 0 down
         for (uint v = 0u; v < 2u; v++) {
@@ -129,15 +145,22 @@ void main() {
             etab[o + 14u] = p.tab_lo; etab[o + 15u] = p.tab_hi;
         }
         // its items: pass 1 at tbase * nob1 on, pass 0 at imax + tbase * nob0 on (each
-        // expert's tiles by its output blocks, the tiles of one block adjacent)
+        // expert's tiles by its output blocks, the tiles of one block adjacent), from row r2; its tall ones pass 1 at
+        // 2 imax + tbase2 * nob1 on, pass 0 at 3 imax + tbase2 * nob0 on, rows 0 .. r2
         for (uint ob = 0u; ob < nob1; ob++)
-            for (uint t = 0u; t < nt; t++) items[tbase * nob1 + ob * nt + t] = uvec4(e, t * TM, ob, 1u);
+            for (uint t = 0u; t < nt; t++) items[tbase * nob1 + ob * nt + t] = uvec4(e, r2 + t * TM, ob, 1u);
         for (uint ob = 0u; ob < nob0; ob++)
-            for (uint t = 0u; t < nt; t++) items[uint(p.imax) + tbase * nob0 + ob * nt + t] = uvec4(e, t * TM, ob, 1u);
-        rbase += c; tbase += nt;
+            for (uint t = 0u; t < nt; t++) items[uint(p.imax) + tbase * nob0 + ob * nt + t] = uvec4(e, r2 + t * TM, ob, 1u);
+        for (uint ob = 0u; ob < nob1; ob++)
+            for (uint t = 0u; t < n2; t++) items[2u * uint(p.imax) + tbase2 * nob1 + ob * n2 + t] = uvec4(e, t * TT, ob, 1u);
+        for (uint ob = 0u; ob < nob0; ob++)
+            for (uint t = 0u; t < n2; t++) items[3u * uint(p.imax) + tbase2 * nob0 + ob * n2 + t] = uvec4(e, t * TT, ob, 1u);
+        rbase += c; tbase += nt; tbase2 += n2;
     }
     if (tid == 0u) {
         aux[0] = tiles * nob1; aux[1] = 1u; aux[2] = 1u; aux[3] = 0u;
         aux[4] = tiles * nob0; aux[5] = 1u; aux[6] = 1u; aux[7] = 0u;
+        aux[8] = tiles2 * nob1; aux[9] = 1u; aux[10] = 1u; aux[11] = 0u;   // the tall items' dispatches
+        aux[12] = tiles2 * nob0; aux[13] = 1u; aux[14] = 1u; aux[15] = 0u;
     }
 }

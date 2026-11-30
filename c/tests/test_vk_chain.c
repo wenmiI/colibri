@@ -3693,9 +3693,10 @@ static void test_moe_rows(int tg, int td, int S, int K, int E, int D, int I) {
             for (size_t i = 0; i < (size_t)S * D; i++) { double d = fabs((double)a[i] - b[i]); if (d > mx) mx = d; if (fabs(a[i]) > ref) ref = fabs(a[i]); }
             CHECK(mx <= (coop ? 2e-3 * ref : 1e-4 * (ref > 1 ? ref : 1)), "moe rows %s/%s S %d%s: max |diff| %.3g of %.3g against chain_moe",
                   gq_type_name(tg), gq_type_name(td), S, coop ? " (matrix units)" : "", mx, ref);
-            int wide = s1.grp_wide > s0.grp_wide;
+            int wide = s1.grp_wide > s0.grp_wide, tall = s1.grp_tall > s0.grp_tall;
             printf("moe rows %s/%s S %d K %d E %d%s: max |diff| %.3g of %.3g against chain_moe\n", gq_type_name(tg), gq_type_name(td), S, K, E,
-                   wide ? " on the matrix units' wider item" : coop ? " on the matrix units" : "", mx, ref);
+                   tall ? " on the matrix units' wider item, tall too" : wide ? " on the matrix units' wider item" : coop ? " on the matrix units" : "",
+                   mx, ref);
             /* the wider item (qmatmul_grp*_bdcw) from 32 rows an expert on average */
             const char *we = getenv("COLI_VK_GRP_WIDE");
             if (coop && !(we && *we)) CHECK(wide == (S * K >= 32 * E), "moe rows %s/%s S %d K %d E %d: %s the wider item", gq_type_name(tg),

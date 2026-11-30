@@ -811,7 +811,7 @@ VK_SPV   += shaders/chain_gemv_bd_i8.spv
 VK_SPV   += shaders/qmatmul_grp_bd.spv shaders/qmatmul_grp_gate_up_bd.spv
 # and both on the matrix units (cooperative matrices at subgroups of 64 or 32)
 VK_SPV   += shaders/qmatmul_gemm_bdc.spv shaders/qmatmul_gemm_bdcw.spv shaders/qmatmul_grp_bdc.spv shaders/qmatmul_grp_gate_up_bdc.spv
-VK_SPV   += shaders/qmatmul_grp_bdcw.spv shaders/qmatmul_grp_gate_up_bdcw.spv
+VK_SPV   += shaders/qmatmul_grp_bdcw.spv shaders/qmatmul_grp_gate_up_bdcw.spv shaders/qmatmul_grp_bdcw_t.spv shaders/qmatmul_grp_gate_up_bdcw_t.spv
 # and for our own formats' experts on the chain's prompt chunks (vk_chain.c: vkc_moe_rows)
 VK_SPV   += shaders/qmatmul_grp_q.spv shaders/qmatmul_grp_gate_up_q.spv
 # and on the matrix units (cooperative matrices at subgroups of 64 or 32)
@@ -1049,6 +1049,13 @@ shaders/qmatmul_grp_gate_up_bdc.spv: shaders/qmatmul_grp_bdc.comp shaders/bdstep
 shaders/qmatmul_grp_gate_up_bdcw.spv: shaders/qmatmul_grp_bdcw.comp shaders/bdstep.glsl shaders/blockdec_table.h
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DGATE_UP $< -o $@
+# the tall item (128 rows, NVFP4): vk_chain.c's grpw_pipe for an expert's rows by 128
+shaders/qmatmul_grp_bdcw_t.spv: shaders/qmatmul_grp_bdcw.comp shaders/bdstep.glsl shaders/blockdec_table.h
+	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
+	$(GLSLC) --target-env=vulkan1.2 -DTALL $< -o $@
+shaders/qmatmul_grp_gate_up_bdcw_t.spv: shaders/qmatmul_grp_bdcw.comp shaders/bdstep.glsl shaders/blockdec_table.h
+	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
+	$(GLSLC) --target-env=vulkan1.2 -DGATE_UP -DTALL $< -o $@
 shaders/qmatmul_grp_gate_up_q.spv: shaders/qmatmul_grp_q.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DGATE_UP $< -o $@

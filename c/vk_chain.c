@@ -142,6 +142,7 @@ typedef struct {
     VkShaderModule mod_cseg; VkPipeline cseg; int cseg_tried;   /* chain_conv_seg.comp: a chunk's short convolutions by segments */
     VkShaderModule mod_grpc[2]; VkPipeline grpc[2][64]; uint8_t grpc_tried[2][64];   /* qmatmul_grp*_bdc.comp: the same on the matrix units */
     VkShaderModule mod_grpw[2]; VkPipeline grpw[2][64]; uint8_t grpw_tried[2][64];   /* qmatmul_grp*_bdcw.comp: their wider item */
+    VkShaderModule mod_grpt[2]; VkPipeline grpt[2]; int grpt_tried[2];   /* qmatmul_grp*_bdcw_t.spv: the tall item (NVFP4) */
     VkShaderModule mod_bdgc; VkPipeline bdgc[64]; uint8_t bdgc_tried[64];             /* qmatmul_gemm_bdc.comp: a GGUF's prompt GEMM on them */
     VkShaderModule mod_bdgw; VkPipeline bdgw[64]; uint8_t bdgw_tried[64];             /* qmatmul_gemm_bdcw.comp: its 128 tile */
     VkShaderModule mod_grpq[2]; VkPipeline grpq[2]; uint8_t grpq_tried[2];      /* our formats' (1, 2, 4) in floats: qmatmul_grp_q.comp */
@@ -3120,8 +3121,8 @@ int vkc_prewarm(const VkcPrewarm *pw) {
      * table entry has only the block table's address for the decoders' tables: nothing is
      * read past them, nothing written. */
     if (ok && (pw->ex_gu || pw->ex_dn || pw->ex_ours) && rows_make()) {
-        struct { int mode, S, K, E, D, I, t_off, imax, i_off, i_row, w_off, w_row, y_off, y_row; uint32_t tab_lo, tab_hi; int tm, bo1, bo0; } rp =
-            {0, 0, 1, 1, 64, 64, 0, 1, 0, 1, 0, 1, 0, 64, 0, 0, 32, 32, 64};
+        struct { int mode, S, K, E, D, I, t_off, imax, i_off, i_row, w_off, w_row, y_off, y_row; uint32_t tab_lo, tab_hi; int tm, bo1, bo0, tall; } rp =
+            {0, 0, 1, 1, 64, 64, 0, 1, 0, 1, 0, 1, 0, 64, 0, 0, 32, 32, 64, 0};
         VkcBind rb[7] = {B(ids, 0), B(tab, 0), B(hid, 1), B(y, 1), B(w, 1), B(x, 1), B(rw, 1)};
         ok = record(KC.rows, rb, 7, &rp, sizeof rp, 1, 1, 1); n += ok;
         uint64_t ta = coli_vk_block_table_addr(g_kd);
@@ -3368,6 +3369,24 @@ static VkPipeline grpw_pipe(int v, int t) {
     }
     return KC.grpw[v][t];
 }
+/* the wider item's tall form for pass v (qmatmul_grp*_bdcw_t.spv, 128 rows by 128 decoded rows; NVFP4 only): an
+ * expert's rows by 128 first, each weight decoded once for 128 rows, not 64, the rest in the wider item; made on first
+ * use. COLI_VK_GRP_TALL=0 never. RX 9060 XT: see docs/ENVIRONMENT.md */
+static VkPipeline grpt_pipe(int v) {
+    static const char *file[2] = {"qmatmul_grp_bdcw_t.spv", "qmatmul_grp_gate_up_bdcw_t.spv"};
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_GRP_TALL"); on = !(e && *e == '0'); }
+    if (!on || !grpw_pipe(v, 40)) return VK_NULL_HANDLE;
+    if (!KC.grpt_tried[v]) {
+        KC.grpt_tried[v] = 1;
+        if (!KC.mod_grpt[v]) KC.mod_grpt[v] = load_module(KC.core.spv_path, file[v]);
+        int32_t c[2] = {40, KC.core.coop_sg};
+        VkSpecializationMapEntry me[2] = {{0, 0, 4}, {1, 4, 4}};
+        VkSpecializationInfo si = {2, me, sizeof c, c};
+        if (KC.mod_grpt[v]) KC.grpt[v] = coop_pipe(KC.mod_grpt[v], &si);
+    }
+    return KC.grpt[v];
+}
 /* the experts' rows a chunk's pairs give each on average from which the wider item takes both
  * passes: COLI_VK_GRP_WIDE (0 never). On an RX 9060 XT (RADV) the wider item is the faster at every
  * chunk the rows bench measured (Inkling-2-Mini's NVFP4 experts a layer: 64 rows 3.7 ms against 4.9,
@@ -3449,18 +3468,20 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     int wide = wr > 0 && !p->floats && p->gfmt >= 100 && p->dfmt >= 100 && pairs >= (size_t)wr * E &&
                grpw_pipe(1, p->gfmt - 100) && grpw_pipe(0, p->dfmt - 100);
     int tm = wide ? 64 : 32, bo1 = wide ? 64 : 32, bo0 = wide ? 128 : 64;
+    /* an expert's rows by 128 in the tall item where both passes are NVFP4 (Inkling-2's experts) */
+    int tall = wide && p->gfmt == 140 && p->dfmt == 140 && grpt_pipe(1) && grpt_pipe(0);
     int nob1 = (p->I + bo1 - 1) / bo1, nob0 = (p->D + bo0 - 1) / bo0;
     /* a pass's items at most: every expert's partial tile and the pairs' whole ones */
     size_t imax = ((pairs + tm - 1) / tm + (size_t)E) * (size_t)(nob1 > nob0 ? nob1 : nob0);
     if (imax > 65535 * 16) return 0;
     uint64_t ta = coli_vk_block_table_addr(g_kd);
     if (!vkc_reserve(&r->cnt, (size_t)3 * E * 4, VKC_DEV) || !vkc_reserve(&r->amap, pairs * 4, VKC_DEV) ||
-        !vkc_reserve(&r->items, 2 * imax * 16, VKC_DEV) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
-        !vkc_reserve(&r->aux, 32, VKC_DEV) || !vkc_reserve(&r->hid, pairs * p->I * 4, VKC_DEV) ||
+        !vkc_reserve(&r->items, (tall ? 4 : 2) * imax * 16, VKC_DEV) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
+        !vkc_reserve(&r->aux, 64, VKC_DEV) || !vkc_reserve(&r->hid, pairs * p->I * 4, VKC_DEV) ||
         !vkc_reserve(&r->yk, pairs * p->D * 4, VKC_DEV) || (wide && !vkc_reserve(&r->x16, (size_t)p->S * p->D * 2, VKC_DEV))) return 0;
-    struct { int mode, S, K, E, D, I, t_off, imax, i_off, i_row, w_off, w_row, y_off, y_row; uint32_t tab_lo, tab_hi; int tm, bo1, bo0; } pc =
+    struct { int mode, S, K, E, D, I, t_off, imax, i_off, i_row, w_off, w_row, y_off, y_row; uint32_t tab_lo, tab_hi; int tm, bo1, bo0, tall; } pc =
         {0, p->S, p->K, E, p->D, p->I, p->t_off, (int)imax, p->i_off, p->i_row, p->w_off, p->w_row, p->y_off, p->y_row,
-         (uint32_t)ta, (uint32_t)(ta >> 32), tm, bo1, bo0};
+         (uint32_t)ta, (uint32_t)(ta >> 32), tm, bo1, bo0, tall};
     uint32_t gp = (uint32_t)((pairs + 255) / 256);
     /* count, plan, scatter: their tables in r */
     VkcBind sb[7] = {B(ids, 0), B(table, 0), B(r->cnt, 1), B(r->amap, 1), B(r->items, 1), B(r->etab, 1), B(r->aux, 1)};
@@ -3484,12 +3505,21 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     VkPipeline pgu = wide ? grpw_pipe(1, p->gfmt - 100) : rows_pipe(1, p->gfmt, !p->floats),
                pdn = wide ? grpw_pipe(0, p->dfmt - 100) : rows_pipe(0, p->dfmt, !p->floats);
     ok = ok && record_indirect(pgu, gb, 5, &pg, sizeof pg, r->aux, 0);
+    if (tall) {   /* the tall items, from 2 imax (their rows the others' do not touch) */
+        pg.ibase = 2 * (int)imax;
+        ok = ok && record_indirect(grpt_pipe(1), gb, 5, &pg, sizeof pg, r->aux, 32);
+    }
     /* down: the packed hidden rows into the pairs' rows (amap) */
     struct { int I, O; float limit; int ibase, kgat, rpw; int act; float a, b; } pd = {p->I, p->D, 0.f, (int)imax, p->K, 0, p->act, p->a, p->b};
     VkcBind db[5] = {B(r->hid, 0), B(r->items, 0), {r->etab->buf, eb0, eb0, 0}, B(r->yk, 1), B(r->amap, 0)};
     ok = ok && record_indirect(pdn, db, 5, &pd, sizeof pd, r->aux, 16);
+    if (tall) {
+        pd.ibase = 3 * (int)imax;
+        ok = ok && record_indirect(grpt_pipe(0), db, 5, &pd, sizeof pd, r->aux, 48);
+    }
     if (ok) KC.st.grp_coop += wide ? 2 : rows_coop(1, p->gfmt, pgu) + rows_coop(0, p->dfmt, pdn);
     if (ok && wide) KC.st.grp_wide += 2;
+    if (ok && tall) KC.st.grp_tall += 2;
     /* the rows' sums over their experts, in rank order */
     pc.mode = 3;
     VkcBind yb[7] = {B(ids, 0), B(table, 0), B(NULL, 0), B(NULL, 0), B(w, 0), B(r->yk, 0), B(y, 1)};
@@ -4751,6 +4781,8 @@ void vkc_shutdown(void) {
         if (KC.mod_grpc[v]) vkDestroyShaderModule(KC.dev, KC.mod_grpc[v], NULL);
         for (int t = 0; t < 64; t++) if (KC.grpw[v][t]) vkDestroyPipeline(KC.dev, KC.grpw[v][t], NULL);
         if (KC.mod_grpw[v]) vkDestroyShaderModule(KC.dev, KC.mod_grpw[v], NULL);
+        if (KC.grpt[v]) vkDestroyPipeline(KC.dev, KC.grpt[v], NULL);
+        if (KC.mod_grpt[v]) vkDestroyShaderModule(KC.dev, KC.mod_grpt[v], NULL);
     }
     if (KC.mod_bdv) vkDestroyShaderModule(KC.dev, KC.mod_bdv, NULL);
     if (KC.mod_bd) vkDestroyShaderModule(KC.dev, KC.mod_bd, NULL);
