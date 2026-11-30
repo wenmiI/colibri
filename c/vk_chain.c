@@ -151,6 +151,7 @@ typedef struct {
     int gv2_all;                      /* chain_gemv2 for every int8 decode matrix it takes (COLI_VK_CHAIN_GEMV2=1, or not NVIDIA) */
     VkPipeline pipe[P_NPIPE];
     VkPipeline gemm[VKC_GEMM_MAX]; int gemm_bm[VKC_GEMM_MAX], gemm_bn[VKC_GEMM_MAX], ngemm;
+    VkPipeline gemm_sk[2]; int gemm_sk_bm[2], gemm_sk_bn[2];   /* the GEMM of a matrix of few outputs: <= 32, <= 128 (COLI_VK_GEMM_SKINNY) */
     VkPipeline dnrec[VKC_DNREC_MAX]; int dnrec_kd[VKC_DNREC_MAX], ndnrec;
     VkShaderModule mod_dnrr; int dnrr_tried;   /* chain_dnrec_rows.spv: a prompt chunk's rows, made on first use */
     VkPipeline dnrr[VKC_DNREC_MAX]; int dnrr_kd[VKC_DNREC_MAX], ndnrr;
@@ -750,6 +751,24 @@ int vkc_init(void) {
         VkSpecializationInfo si = {7, me, sizeof sv, sv};
         if (!(KC.gemm[k] = make_pipe(KC.mod_gemm, &si))) break;
         KC.gemm_bm[k] = t[0]; KC.gemm_bn[k] = t[1]; KC.ngemm = k + 1;
+    }
+    /* a matrix of 128 outputs or fewer at a prompt's rows: the backend's tiles give it one or two columns of
+     * workgroups (Inkling-2-Mini's loop gates 64 x 4608, its router 128 x 2304, its sinks 24 x 2304: 16 to 32
+     * workgroups a 1024-row chunk). Tiles of 32 outputs by 32 rows for 32 outputs or fewer, by 64 rows for 128 or
+     * fewer: RX 9060 XT, bf16, 1024 rows, 24 x 2304 138 -> 57 us, 32 x 2304 133 -> 57, 64 x 4608 268 -> 154, 128 x 2304
+     * 140 -> 132. COLI_VK_GEMM_SKINNY "bm bn bk tm tn pf" one tile for both, "0" none */
+    for (int k = 0; KC.mod_gemm && k < 2; k++) {
+        int t[6] = {32, k ? 64 : 32, 32, 2, k ? 4 : 2, 1};
+        const char *e = getenv("COLI_VK_GEMM_SKINNY");
+        if (e && *e) { t[0] = 0; sscanf(e, "%d %d %d %d %d %d", &t[0], &t[1], &t[2], &t[3], &t[4], &t[5]); }
+        long th = t[3] > 0 && t[4] > 0 ? (long)(t[0] / t[3]) * (t[1] / t[4]) : 0;
+        if (t[0] > 0 && t[1] > 0 && t[2] >= 8 && t[2] % 8 == 0 && t[0] % t[3] == 0 && t[1] % t[4] == 0 && th >= 32 && th <= 256) {
+            int32_t sv[7] = {t[0], t[1], t[2], t[3], t[4], (int32_t)th, t[5] ? 1 : 0};
+            VkSpecializationMapEntry me[7];
+            for (int i = 0; i < 7; i++) me[i] = (VkSpecializationMapEntry){(uint32_t)i, (uint32_t)(i * 4), 4};
+            VkSpecializationInfo si = {7, me, sizeof sv, sv};
+            if ((KC.gemm_sk[k] = make_pipe(KC.mod_gemm, &si))) { KC.gemm_sk_bm[k] = t[0]; KC.gemm_sk_bn[k] = t[1]; }
+        }
     }
     VkCommandPoolCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = KC.core.qfam};
@@ -1856,6 +1875,11 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
              ti->I % 64 == 0 && ti->O % 128 == 0 && ti->rowWords % 4 == 0) {
         ok = record(KC.tg, bd, 4, &pc, sizeof pc, (uint32_t)((S + 63) / 64), (uint32_t)(ti->O / 128), 1);
         KC.st.tile_gemms += ok;
+    }
+    else if (path >= 0 && ti->O <= 128 && KC.gemm_sk[ti->O > 32]) {
+        const int k = ti->O > 32;
+        ok = record(KC.gemm_sk[k], bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + KC.gemm_sk_bm[k] - 1) / KC.gemm_sk_bm[k]),
+                    (uint32_t)((S + KC.gemm_sk_bn[k] - 1) / KC.gemm_sk_bn[k]), 1);
     }
     else if (path >= 0)
         ok = record(KC.gemm[path], bd, 4, &pc, sizeof pc, (uint32_t)((ti->O + KC.gemm_bm[path] - 1) / KC.gemm_bm[path]),
@@ -4649,6 +4673,7 @@ void vkc_shutdown(void) {
         if (KC.mmod[i]) vkDestroyShaderModule(KC.dev, KC.mmod[i], NULL);
     }
     for (int i = 0; i < KC.ngemm; i++) vkDestroyPipeline(KC.dev, KC.gemm[i], NULL);
+    for (int k = 0; k < 2; k++) if (KC.gemm_sk[k]) vkDestroyPipeline(KC.dev, KC.gemm_sk[k], NULL);
     if (KC.tg) vkDestroyPipeline(KC.dev, KC.tg, NULL);
     if (KC.mod_tg) vkDestroyShaderModule(KC.dev, KC.mod_tg, NULL);
     for (int i = 0; i < KC.ndnrec; i++) vkDestroyPipeline(KC.dev, KC.dnrec[i], NULL);
