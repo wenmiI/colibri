@@ -58,7 +58,7 @@ static const char *const pipe_file[P_NPIPE] = {
 #define VKC_FA_SLICE 16 /* chain_attn_flash's units of COLI_VK_ATTN_SLICE's budget to chain_attnb's one */
 #define VKC_FRAMES 16
 #define VKC_STAGE0 (((size_t)16 << 20) / VKC_FRAMES)   /* a frame's first staging buffer: 16 MiB over the frames, as when they were 4 of 4 MiB */
-#define VKC_BIND 8
+#define VKC_BIND 9   /* the 9th: chain_relattn_coop5.comp's log-sum-exps (its ranges, a split's merge) */
 #define VKC_TRACK 64
 #define VKC_PROF_Q 512
 /* COLI_VK_CHAIN_PROF=1: device time per kind of op (timestamps after every op; ops
@@ -3697,6 +3697,9 @@ static int g_relattn_kv8;    /* vkc_relattn_kv8: int8 with a scale a row (before
 static int g_relattn_kv4;    /* vkc_relattn_kv4: int4 with a scale a group of 32 (before kv8 and kv16) */
 /* chain_relattn_coop.comp (vkc_relattn's prompt rows on the matrix units): a pipeline per (hd 64 or 128, the ring's form) */
 static struct { VkShaderModule mod; VkPipeline pipe[2][4]; int tried, ptried[2][4]; } g_kcoop[2], g_kcoop2[2], g_kcoop3[2], g_kcoop4[2];
+static VkcBuf *g_rel_lb, *g_rel_scr;   /* the split's log-sum-exps (the caller's), the ranges' own */
+static struct { VkShaderModule mod[2]; VkPipeline pipe[2][4][2]; int tried[2], ptried[2][4][2]; int direct; } g_kcoop5[2];   /* [cold] */
+#define KCOOP5 (g_kcoop5[g_kd])
 #define KCOOP (g_kcoop[g_kd])
 #define KCOOP2 (g_kcoop2[g_kd])
 #define KCOOP3 (g_kcoop3[g_kd])
@@ -3883,6 +3886,11 @@ static void kx_shutdown(void) {
     for (int k = 0; k < 2; k++) for (int f = 0; f < 4; f++) if (KCOOP4.pipe[k][f]) vkDestroyPipeline(KC.dev, KCOOP4.pipe[k][f], NULL);
     if (KCOOP4.mod) vkDestroyShaderModule(KC.dev, KCOOP4.mod, NULL);
     memset(&KCOOP4, 0, sizeof KCOOP4);
+    for (int k = 0; k < 2; k++) for (int f = 0; f < 4; f++) for (int c = 0; c < 2; c++)
+        if (KCOOP5.pipe[k][f][c]) vkDestroyPipeline(KC.dev, KCOOP5.pipe[k][f][c], NULL);
+    for (int c = 0; c < 2; c++) if (KCOOP5.mod[c]) vkDestroyShaderModule(KC.dev, KCOOP5.mod[c], NULL);
+    memset(&KCOOP5, 0, sizeof KCOOP5);
+    if (g_rel_scr && g_rel_scr->d == g_kd) { vkc_free(g_rel_scr); g_rel_scr = NULL; }
     memset(&KCOOP, 0, sizeof KCOOP);
     if (KDEC.mod) vkDestroyShaderModule(KC.dev, KDEC.mod, NULL);
     memset(&KDEC, 0, sizeof KDEC);
@@ -4177,6 +4185,89 @@ static VkPipeline kcoop4_pipe(int hd, int kvf) {
     if (chain_pipe(&ci, &KCOOP4.pipe[k][kvf]) != VK_SUCCESS) KCOOP4.pipe[k][kvf] = VK_NULL_HANDLE;
     return KCOOP4.pipe[k][kvf];
 }
+/* COLI_VK_RELATTN_T (on; =0 off): chain_relattn_coop5.comp before coop4 where the probe allows it. RX 9060 XT, Inkling-2-Mini:
+ * see docs/ENVIRONMENT.md */
+static int g_relattn_t = -1, g_rel_tmin = 0, g_rel_lse = -1;
+int vkc_relattn_t(int on) {
+    if (g_relattn_t < 0) { const char *e = getenv("COLI_VK_RELATTN_T"); g_relattn_t = !(e && *e == '0'); }
+    int was = g_relattn_t;
+    if (on >= 0) g_relattn_t = on;
+    return was;
+}
+void vkc_relattn_split(int tmin, VkcBuf *lse, int lse_off) {
+    g_rel_tmin = tmin > 0 ? tmin : 0; g_rel_lb = lse_off >= 0 ? lse : NULL; g_rel_lse = g_rel_lb ? lse_off : -1;
+}
+static VkPipeline make_coop_pipe(VkShaderModule mod, const int32_t *sv, int n);
+/* chain_coop_probe.comp once: 1 where every lane's accumulator and B elements agree (chain_relattn_coop5.comp's
+ * premise), 0 otherwise or without the shader; runs its own frame, so never inside another */
+int vkc_relattn_t_ready(void) {
+    if (!vkc_ready() || KC.core.coop_sg != 64) return 0;
+    if (KCOOP5.direct) return KCOOP5.direct > 0;
+    if (KC.cur >= 0) return 0;   /* a frame is open: not decided yet, and not here */
+    KCOOP5.direct = -1;
+    VkShaderModule mod = load_module(KC.core.spv_path, "chain_coop_probe.spv");
+    if (!mod) return 0;
+    int32_t sv[4] = {128, KC.core.coop_sg, 0, 16};
+    VkPipeline pp = make_coop_pipe(mod, sv, 4);
+    VkcBuf *ob = pp ? vkc_buf(64 * 4, VKC_DOWN) : NULL;
+    int ok = 0;
+    if (ob) {
+        VkcBind bd[4] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(ob, 1)};
+        if (vkc_begin() && vkc_zero(ob, 0, 64) && record(pp, bd, 4, NULL, 0, 1, 1, 1) && vkc_submit(1)) {
+            const uint32_t *o = (const uint32_t *)vkc_ptr(ob);
+            ok = 1;
+            for (int i = 0; i < 64; i++) ok &= o[i] == 1;
+        }
+        vkc_free(ob);
+    }
+    if (pp) vkDestroyPipeline(KC.dev, pp, NULL);
+    vkDestroyShaderModule(KC.dev, mod, NULL);
+    KCOOP5.direct = ok ? 1 : -1;
+    if (!ok) fprintf(stderr, "[VK] chain: the matrix units' accumulator and B layouts differ here: chain_relattn_coop5.comp off\n");
+    return ok;
+}
+static VkPipeline make_coop_pipe(VkShaderModule mod, const int32_t *sv, int n) {
+    VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    VkSpecializationInfo si = {(uint32_t)n, me, (size_t)n * 4, sv};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
+        .requiredSubgroupSize = (uint32_t)KC.core.coop_sg};
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &rss,
+                  .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main",
+                  .pSpecializationInfo = &si}, .layout = KC.pl};
+    VkPipeline pp = VK_NULL_HANDLE;
+    host_first();
+    if (chain_pipe(&ci, &pp) != VK_SUCCESS) pp = VK_NULL_HANDLE;
+    return pp;
+}
+static VkPipeline kcoop5_pipe(int hd, int kvf, int cold) {
+    static const char *file[2] = {"chain_relattn_coop5.spv", "chain_relattn_coop5_cold.spv"};
+    const int k = hd == 128;
+    if ((hd != 64 && hd != 128) || kvf < 0 || kvf > 3 || KCOOP5.direct <= 0 || !vkc_ready()) return VK_NULL_HANDLE;
+    if (KCOOP5.pipe[k][kvf][cold] || KCOOP5.ptried[k][kvf][cold]) return KCOOP5.pipe[k][kvf][cold];
+    KCOOP5.ptried[k][kvf][cold] = 1;
+    if (kc_shared_limit() < 48 * 1024) return VK_NULL_HANDLE;
+    if (!KCOOP5.tried[cold]) { KCOOP5.tried[cold] = 1; KCOOP5.mod[cold] = load_module(KC.core.spv_path, file[cold]); }
+    if (!KCOOP5.mod[cold]) return VK_NULL_HANDLE;
+    int32_t sv[4] = {hd, KC.core.coop_sg, kvf, 16};
+    KCOOP5.pipe[k][kvf][cold] = make_coop_pipe(KCOOP5.mod[cold], sv, 4);
+    return KCOOP5.pipe[k][kvf][cold];
+}
+int vkc_relattn_cold(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *tau, VkcBuf *lse, const VkcRelAttn *p, int c0, int c1,
+                     int ccap, int lse_off) {
+    KC.kind = PK_ATTN;
+    const int kvf = g_relattn_kv4 ? 3 : g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
+    VkPipeline cp = p->KVH * 3 == p->H && p->d_rel <= 16 && c1 > c0 && ccap >= c1 - c0 && lse && lse_off >= 0 ? kcoop5_pipe(p->hd, kvf, 1)
+                  : VK_NULL_HANDLE;
+    if (!cp) return 0;
+    struct { VkcRelAttn a; int s0, mode, nc, tmin, lse_off, tend; } x = {*p, 0, 1, 0, c0, lse_off, c1};
+    x.a.cap = ccap; x.a.k_off = x.a.v_off = 0; x.a.window = 0; x.a.has_sink = 0;
+    VkcBind bd[9] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(tau, 0), B(lse, 1)};
+    KC.st.relattn_cold++;
+    return record(cp, bd, 9, &x, sizeof x, (uint32_t)((p->S + 63) / 64), (uint32_t)p->KVH, 1);
+}
 static VkPipeline kcoop2_pipe(int hd, int kvf) {
     const int k = hd == 128, sg = KC.core.coop_sg;
     if ((hd != 64 && hd != 128) || kvf < 0 || kvf > 3 || (sg != 32 && sg != 64) || !vkc_ready()) return VK_NULL_HANDLE;
@@ -4211,7 +4302,7 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
         if (p->window > 0 && nmax > p->window) nmax = p->window;
         const int nc = (nmax + 127) / 128;
         const size_t need = (size_t)p->S * p->H * nc * (p->hd + 2) * sizeof(float);
-        if (p->S <= 8 && nc >= 2 && g_relattn_part && need <= g_relattn_part->bytes && relattn_split_wanted()) {
+        if (p->S <= 8 && nc >= 2 && g_relattn_part && need <= g_relattn_part->bytes && relattn_split_wanted() && !g_rel_tmin && g_rel_lse < 0) {
             struct { VkcRelAttn a; int s0, mode, nc; } x = {*p, 0, 1, nc};
             VkcBind b1[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(g_relattn_part, 1), B(kvs, 0), B(r, 0), B(relp, 0), B(tau, 0)};
             VkcBind b2[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(g_relattn_part, 0), B(r, 0), B(relp, 0), B(tau, 0)};
@@ -4265,6 +4356,52 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
     {
         const int kvf = g_relattn_kv4 ? 3 : g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
         const int al = kvf >= 2 ? !p->k_off && !p->v_off : kvf == 1 ? p->k_off % 2 == 0 && p->v_off % 2 == 0 : 1;
+        /* the transposed scores (coop5): 64 rows of each of a KV head's three heads a workgroup; a split step's only kernel */
+        VkPipeline tp5 = (S >= 64 || g_rel_tmin > 0) && p->d_rel <= 16 && al && p->KVH * 3 == p->H && vkc_relattn_coop(-1) &&
+                         (vkc_relattn_t(-1) || g_rel_tmin > 0 || g_rel_lse >= 0) ? kcoop5_pipe(p->hd, kvf, 0) : VK_NULL_HANDLE;
+        if (!tp5 && (g_rel_tmin > 0 || g_rel_lse >= 0)) return 0;   /* the split's part: no other kernel bounds its positions */
+        if (tp5) {
+            /* a matrix-unit position costs about a sixteenth of the budget's (coop5 at 14-22 TFLOPS on an RX 9060 XT);
+             * a workgroup is 64 rows of a KV head */
+            const double w5 = (double)p->H * p->hd / 16;
+            const int lo = p->window > 0 ? 0 : g_rel_tmin, hi = p->pos_base + S, np5 = npos - lo;
+            rr = attn_slice_rows(S, np5 - S, w5, 64, p->KVH);
+            /* a global layer's slices of rows below 512 (64 workgroups) starve the device: its positions go in ranges of
+             * all the rows instead, a submission each within the budget, merged by their log-sum-exps (RX 9060 XT, 1536 rows
+             * after 65536 positions: 24 slices of 64 rows, 8 workgroups each, 8 TFLOPS) */
+            long long bud = attn_slice_budget();
+            int range = 0;
+            if (p->window <= 0 && bud && rr < S && rr < 512) {
+                range = (int)((double)bud / ((double)S * w5)) / 32 * 32;
+                if (range < 2048) range = 2048;
+                if (range >= np5) range = 0;
+            }
+            VkcBuf *lb = g_rel_lb; int loff = g_rel_lse;
+            if (range && !lb) {
+                if (!vkc_reserve(&g_rel_scr, (size_t)S * p->H * 4, VKC_DEV)) return 0;
+                lb = g_rel_scr; loff = 0;
+            }
+            int first = 1;
+            for (int a = lo; ok && a < hi; ) {
+                const int e = !range || a + range >= p->pos_base ? hi : a + range;   /* the last range: to the step's own rows */
+                const int rs = range ? attn_slice_rows(S, e - a - S > 0 ? e - a - S : 0, w5, 64, p->KVH) : rr;
+                for (int r0 = 0; ok && r0 < S; r0 += rs) {
+                    struct { VkcRelAttn a; int s0, mode, nc, tmin, lse_off, tend; } x = {*p, r0, first ? 0 : 1, 0, a, lb ? loff : -1, e};
+                    x.a.S = S - r0 < rs ? S - r0 : rs;
+                    x.a.q_off += r0 * p->q_row; x.a.o_off += r0 * p->o_row; x.a.r_off += r0 * p->r_row; x.a.tau_off += r0;
+                    if (p->has_sink) x.a.sink_off += r0 * p->H;
+                    if (!first) x.a.has_sink = 0;   /* the sink is the first part's */
+                    if (lb) x.lse_off += r0 * p->H;
+                    if ((r0 || !first) && !attn_slice_next()) return 0;
+                    VkcBind b5[9] = {bd[0], bd[1], bd[2], bd[3], bd[4], bd[5], bd[6], bd[7], B(lb, 1)};
+                    ok = record(tp5, b5, 9, &x, sizeof x, (uint32_t)((x.a.S + 63) / 64), (uint32_t)p->KVH, 1);
+                    KC.st.relattn_coop += ok; KC.st.relattn_t += ok;
+                }
+                KC.st.relattn_ranges += range != 0;
+                first = 0; a = e;
+            }
+            return ok;
+        }
         /* rows a workgroup: 32 of each of a KV head's three heads (coop4), else 64 of a head */
         VkPipeline cp = S >= 64 && p->d_rel <= 16 && al && p->KVH * 3 == p->H && vkc_relattn_coop(-1) && vkc_relattn_coop3(-1) &&
                         vkc_relattn_gqa(-1) ? kcoop4_pipe(p->hd, kvf) : VK_NULL_HANDLE;

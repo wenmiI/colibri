@@ -818,7 +818,7 @@ VK_SPV   += shaders/qmatmul_grp_q.spv shaders/qmatmul_grp_gate_up_q.spv
 VK_SPV   += shaders/qmatmul_grp_qc.spv shaders/qmatmul_grp_gate_up_qc.spv
 # inkling's chain ops (made on first use): the short convolution and the attention
 # with its relative-position bias
-VK_SPV   += shaders/chain_sconv.spv shaders/chain_relattn.spv shaders/chain_relattn_tile.spv shaders/chain_cp2q8.spv shaders/chain_cp2q4.spv shaders/chain_relattn_dec.spv shaders/chain_relattn_dec4.spv shaders/chain_relattn_coop.spv shaders/chain_relattn_coop2.spv shaders/chain_relattn_coop3.spv shaders/chain_relattn_coop4.spv shaders/chain_conv_seg.spv
+VK_SPV   += shaders/chain_sconv.spv shaders/chain_relattn.spv shaders/chain_relattn_tile.spv shaders/chain_cp2q8.spv shaders/chain_cp2q4.spv shaders/chain_relattn_dec.spv shaders/chain_relattn_dec4.spv shaders/chain_relattn_coop.spv shaders/chain_relattn_coop2.spv shaders/chain_relattn_coop3.spv shaders/chain_relattn_coop4.spv shaders/chain_relattn_coop5.spv shaders/chain_relattn_coop5_cold.spv shaders/chain_coop_probe.spv shaders/chain_conv_seg.spv
 # blocked attention for prompt chunks (made on first use; vk_chain.c, chain_attnb.comp)
 VK_SPV   += shaders/chain_attnb.spv
 # a grid of copy regions in one dispatch (made on first use; vk_chain.c, chain_copy2d.comp)
@@ -1065,6 +1065,10 @@ shaders/chain_kda_rows.spv: shaders/chain_kda.comp
 shaders/qmatmul_grp_gate_up_qc.spv: shaders/qmatmul_grp_qc.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 -DGATE_UP $< -o $@
+# chain_relattn_coop5.comp's cold part: the positions before a split's, from a cold buffer, merged in
+shaders/chain_relattn_coop5_cold.spv: shaders/chain_relattn_coop5.comp
+	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
+	$(GLSLC) --target-env=vulkan1.2 -DCOLD $< -o $@
 shaders/%.spv: shaders/%.comp
 	@command -v $(GLSLC) >/dev/null 2>&1 || { echo "glslc not found: install shaderc (for VK=1)" >&2; exit 1; }
 	$(GLSLC) --target-env=vulkan1.2 $< -o $@

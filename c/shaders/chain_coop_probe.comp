@@ -1,0 +1,28 @@
+#version 450
+// The device's cooperative matrix layouts as chain_relattn_coop5.comp needs them (vk_chain.c, vkc_relattn_t_ready): a
+// 16x16 accumulator's element e of a lane and a float16 B operand's element e are the same (row, column), and every
+// element of a lane is in column lane % 16. o[lane] = 1 where this lane's are.
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(constant_id = 1) const int SG = 64;
+layout(local_size_x_id = 1) in;
+layout(std430, binding = 3) writeonly buffer OB { uint o[]; };
+shared float sf[256];
+shared float16_t sh[256];
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    for (uint e = lane; e < 256u; e += uint(SG)) { sf[e] = float(e); sh[e] = float16_t(float(e)); }
+    barrier();
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(a, sf, 0, 16, gl_CooperativeMatrixLayoutRowMajor);   // element (row, col): row * 16 + col
+    coopMatLoad(b, sh, 0, 16, gl_CooperativeMatrixLayoutRowMajor);   // element (k, n): k * 16 + n
+    uint ok = a.length() == b.length() ? 1u : 0u;
+    for (int e = 0; e < a.length() && e < b.length(); e++) {
+        const uint v = uint(a[e]);
+        ok &= uint(float(b[e])) == v && (v & 15u) == (lane & 15u) ? 1u : 0u;
+    }
+    o[lane] = ok;
+}

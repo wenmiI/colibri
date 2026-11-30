@@ -4949,15 +4949,19 @@ static int ink_serve_start(Model *m, Tok *T, SReq *q, int **ids_out, int *np_out
      * the KV slots are position-indexed, so this has to be the real offset. */
     ColiPromptBreak brk = { .poll = ink_prompt_poll, .id = q->id };
     int chain = 0;   /* a chain runs its layers on the device and is not stopped inside */
+    int seg_rows = 2048;   /* a served prompt's segment (coli_prompt_segment_rows) */
 #ifdef COLI_VULKAN
     chain = g_vk_chain != 0;
+    /* Inkling-2's chain: two of its prompt chunks a segment, so none is cut short (2048 rows went in a chunk of 1536
+     * and one of 512: a 15310-token prompt 10.8 s served against 9.9 in the CLI's one forward; 3072 rows 9.9 s) */
+    if (chain && c->v2) seg_rows = 2 * ink2c_chunk_plan();
 #endif
     float *logit = NULL;
     int whole_steps = 0;   /* stopped between two segments: the state is the prompt read so far */
     if (lone && chain && q->logprobs == 0 && !media) {
         /* a chain is not stopped inside its forward: the prompt goes in segments, checked
          * between them, each a whole step (its rings and banks as complete as any step's) */
-        int seg = coli_prompt_segment_rows(2048);
+        int seg = coli_prompt_segment_rows(seg_rows);
         whole_steps = 1;
         int marks[2], nm = ps_plain ? ink_ps_marks(T, ids, np, reuse, marks) : 0, mk = 0;   /* each kept (ink_ps_save) */
         for (int at = reuse; at < np; ) {

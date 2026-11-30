@@ -926,19 +926,20 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     /* the three kernels: chain_relattn_coop3.comp (a subgroup's rows; d_rel <= 16, subgroups of 64),
      * chain_relattn_coop2.comp (one pass; d_rel <= 16) and chain_relattn_coop.comp (two) */
     if (S >= 64 && dr <= 32 && (hd == 64 || hd == 128))
-        for (int kk = 4; kk >= 1; kk--) {   /* 4: chain_relattn_coop4.comp (a KV head's three heads a workgroup) */
+        for (int kk = 5; kk >= 1; kk--) {   /* 4: chain_relattn_coop4.comp (a KV head's three heads a workgroup); 5: coop5 */
             vkc_relattn_coop(1);
+            const int w5 = vkc_relattn_t(kk == 5);
             const int w4 = vkc_relattn_gqa(kk == 4), w3 = vkc_relattn_coop3(kk >= 3), w2 = vkc_relattn_coop2(kk >= 2);
             VkcStats c0; vkc_stats(&c0);
             vkc_begin(); int okc = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
             VkcStats c1; vkc_stats(&c1);
-            vkc_relattn_coop2(w2); vkc_relattn_coop3(w3); vkc_relattn_gqa(w4);
+            vkc_relattn_coop2(w2); vkc_relattn_coop3(w3); vkc_relattn_gqa(w4); vkc_relattn_t(w5);
             vkc_relattn_coop(0);
-            const int ran4 = c1.relattn_gqa > c0.relattn_gqa, ran3 = c1.relattn_coop3 > c0.relattn_coop3,
+            const int ran5 = c1.relattn_t > c0.relattn_t, ran4 = c1.relattn_gqa > c0.relattn_gqa, ran3 = c1.relattn_coop3 > c0.relattn_coop3,
                       ran2 = c1.relattn_coop2 > c0.relattn_coop2;
-            if ((kk == 4 && !ran4) || (kk == 3 && !ran3) || (kk == 2 && !ran2)) continue;   /* not its case or no pipeline */
+            if ((kk == 5 && !ran5) || (kk == 4 && !ran4) || (kk == 3 && !ran3) || (kk == 2 && !ran2)) continue;   /* not its case or no pipeline */
             if (c1.relattn_coop > c0.relattn_coop) {
-                const char *nm = ran4 ? "4" : ran3 ? "3" : ran2 ? "2" : "";
+                const char *nm = ran5 ? "5" : ran4 ? "4" : ran3 ? "3" : ran2 ? "2" : "";
                 double ec = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
                 CHECK(okc && ec < 5e-3, "relattn coop%s S %d pos %d window %d hd %d heads %d/%d: err %.2e", nm, S,
                       pos_base, window, hd, H, KVH, ec);
@@ -946,6 +947,49 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
                        nm, S, pos_base, window, hd, sink, ec);
             }
         }
+    /* the split (chain_relattn_coop5.comp from tmin with the rows' log-sum-exps, then its COLD form over [0, tmin) from a
+     * cold buffer of the ring's rows, merged in): the whole attention again, within f16's rounding of the reference */
+    /* (the cold part has no bias: its positions are past ext from every row, as a split's past the mirror are) */
+    if (S >= 64 && dr <= 16 && hd == 128 && H == 3 * KVH && window == 0 && pos_base - ext >= 64 && vkc_relattn_t_ready()) {
+        const int tmin = pos_base - ext < pos_base / 2 ? pos_base - ext : pos_base / 2, ccap = tmin;
+        float *cold = calloc((size_t)2 * KVH * ccap * hd, sizeof *cold);
+        for (int hh = 0; hh < KVH; hh++) for (int tt = 0; tt < tmin; tt++) {
+            memcpy(cold + ((size_t)hh * ccap + tt) * hd, kr + koff + ((size_t)hh * cap + tt % cap) * hd, (size_t)hd * sizeof *cold);
+            memcpy(cold + (size_t)KVH * ccap * hd + ((size_t)hh * ccap + tt) * hd, vr + koff + ((size_t)hh * cap + tt % cap) * hd, (size_t)hd * sizeof *cold);
+        }
+        VkcBuf *ckb = up(cold, (size_t)KVH * ccap * hd), *cvb = up(cold + (size_t)KVH * ccap * hd, (size_t)KVH * ccap * hd);
+        VkcBuf *o2 = vkc_buf(no * 4, VKC_DOWN), *lb = vkc_buf((size_t)S * H * 4, VKC_DEV);
+        VkcStats c0; vkc_stats(&c0);
+        vkc_relattn_coop(1);
+        vkc_relattn_split(tmin, lb, 0);
+        vkc_begin(); int oks = vkc_relattn(qb, kb, vb, o2, sb, rb, pb, tb, &p);
+        vkc_relattn_split(0, NULL, -1);
+        oks = oks && vkc_relattn_cold(qb, ckb, cvb, o2, tb, lb, &p, 0, tmin, ccap, 0);
+        vkc_submit(1);
+        vkc_relattn_coop(0);
+        VkcStats c1; vkc_stats(&c1);
+        double es = relerr((float *)vkc_ptr(o2), ref, no, 1e-3);
+        CHECK(oks && c1.relattn_cold > c0.relattn_cold && es < 5e-3, "relattn split at %d S %d pos %d hd %d sink %d heads %d/%d: err %.2e",
+              tmin, S, pos_base, hd, sink, H, KVH, es);
+        printf("  relattn split at %d (coop5 + cold) S %d pos %d sink %d: err %.2e against float32's reference\n", tmin, S, pos_base, sink, es);
+        /* the positions in ranges of all the rows (a budget small enough that the rows' slices would be under 512): ranges
+         * of 2048 positions, three or more past 4096 */
+        if (S > 64 && pos_base > 4096) {
+        setenv("COLI_VK_ATTN_SLICE", "1048576", 1);
+        vkc_relattn_coop(1);
+        vkc_stats(&c0);
+        vkc_begin(); int okr = vkc_relattn(qb, kb, vb, o2, sb, rb, pb, tb, &p); vkc_submit(1);
+        vkc_stats(&c1);
+        vkc_relattn_coop(0);
+        unsetenv("COLI_VK_ATTN_SLICE");
+        double er = relerr((float *)vkc_ptr(o2), ref, no, 1e-3);
+        CHECK(okr && c1.relattn_ranges >= c0.relattn_ranges + 3 && er < 5e-3, "relattn ranges S %d pos %d hd %d sink %d heads %d/%d: err %.2e (%llu ranges)",
+              S, pos_base, hd, sink, H, KVH, er, c1.relattn_ranges - c0.relattn_ranges);
+        printf("  relattn in %llu ranges S %d pos %d sink %d: err %.2e against float32's reference\n", c1.relattn_ranges - c0.relattn_ranges,
+               S, pos_base, sink, er);
+        }
+        vkc_free(ckb); vkc_free(cvb); vkc_free(o2); vkc_free(lb); free(cold);
+    }
     /* the ring in int8 with a scale a row (vkc_relattn_kv8, kv8.h; its offsets 0): mode 0 and the tiles the same bits
      * again, the values within int8's rounding of the reference; and chain_cp2q8.comp writes a ring's float32 rows as
      * kv8.h packs them (a code within one: the device's division need not round as the host's) */
@@ -1145,6 +1189,11 @@ static void test_relattn_tiles(void) {
     test_relattn_h(37, 0, 0, 64, 128, 16, 64, 1, 24, 8);          /* a first chunk, global */
     test_relattn_h(70, 1100, 1024, 1024, 128, 16, 1024, 1, 6, 2);  /* Inkling-2-Mini's window over a full ring */
     test_relattn_h(130, 300, 0, 512, 128, 16, 1024, 1, 24, 8);     /* a prompt chunk of a global layer: the matrix units' */
+    test_relattn_h(192, 2048, 0, 2240, 128, 16, 1024, 1, 24, 8);   /* coop5: whole workgroups, most distances past ext */
+    test_relattn_h(200, 1500, 1024, 1024, 128, 16, 1024, 1, 24, 8); /* coop5: a sliding layer over a wrapped ring */
+    test_relattn_h(77, 90, 0, 167, 128, 16, 1024, 0, 24, 8);       /* coop5: no sink, rows that end a tile short */
+    test_relattn_h(77, 1500, 0, 1577, 128, 16, 1024, 0, 24, 8);    /* coop5's split, no sink, a tile short */
+    test_relattn_h(192, 5000, 0, 5192, 128, 16, 1024, 1, 24, 8);   /* coop5's ranges (a small budget) and split */
     test_relattn_h(96, 50, 0, 256, 64, 16, 64, 0, 8, 2);           /* the same at hd 64, no sink */
     test_relattn_h(45, 200, 64, 64, 128, 16, 64, 0, 3, 1);         /* t0 sliding by one a row, a wrapped ring */
     test_relattn_h(29, 5, 0, 64, 24, 4, 16, 1, 2, 2);              /* one head a KV head, odd dims, past ext */
@@ -4944,6 +4993,7 @@ int main(int argc, char **argv) {
     }
     if (!coli_vk_init(spv)) { printf("FAIL: no Vulkan device (shaders %s)\n", spv); return 1; }
     if (!vkc_init()) { printf("FAIL: the chain's pipelines did not come up\n"); return 1; }
+    vkc_relattn_t_ready();   /* chain_relattn_coop5.comp's layout probe, outside every frame */
     if (getenv("COLI_VK_CHAIN_BENCH")) {
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "bd")) bench_bd();
         if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "relattn")) { bench_relattn_dec(); return 0; }

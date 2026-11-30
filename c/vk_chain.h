@@ -474,6 +474,19 @@ int  vkc_relattn_coop(int on);
 int  vkc_relattn_coop2(int on);   /* COLI_VK_RELATTN_COOP2 (on): the one-pass kernel, chain_relattn_coop2.comp */
 int  vkc_relattn_coop3(int on);   /* COLI_VK_RELATTN_COOP3 (on): a subgroup's rows its own, chain_relattn_coop3.comp */
 int  vkc_relattn_gqa(int on);     /* COLI_VK_RELATTN_GQA (on): a KV head's three heads a workgroup, chain_relattn_coop4.comp */
+/* COLI_VK_RELATTN_T (on): before coop4, chain_relattn_coop5.comp, the scores transposed (keys by rows) so the softmax and
+ * P stay in registers, 32 rows of a head a subgroup. Only where vkc_relattn_t_ready's probe found the device's
+ * accumulator and B operand layouts lane for lane alike; that probe runs once, outside a frame (an engine's setup). */
+int  vkc_relattn_t(int on);
+int  vkc_relattn_t_ready(void);
+/* The attention split at a position (the K/V past the device's mirror, inkling2_chain.h): with tmin > 0 the next
+ * vkc_relattn calls read only positions tmin.. of the ring (chain_relattn_coop5.comp; others decline, so a split step
+ * takes it or fails) and, with lse and lse_off >= 0, leave each row's and head's log-sum-exp in lse at lse_off + row *
+ * H + h. (0, NULL, -1): as before. vkc_relattn_cold then merges in the positions [c0, c1) from a cold buffer (KVH x
+ * ccap rows, position t at row t - c0, the ring's form): o's rows and their log-sum-exps in place. */
+void vkc_relattn_split(int tmin, VkcBuf *lse, int lse_off);
+int  vkc_relattn_cold(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *tau, VkcBuf *lse, const VkcRelAttn *p, int c0, int c1,
+                      int ccap, int lse_off);
 /* Inkling-2's ops (chain_ink2.comp, made on first use; inkling2_chain.h):
  *   vkc_ink2_mix   the attention residuals' mix of nb block states (b_off + s*b_row + e*D) and
  *                  the partial stream (x_off + s*x_row), each RMS-normalised without a weight,
@@ -983,6 +996,9 @@ typedef struct {
     unsigned long long relattn_coop2;  /* of the calls, on chain_relattn_coop2.comp (one pass) */
     unsigned long long relattn_coop3;  /* of the calls, on chain_relattn_coop3.comp (a subgroup's rows) */
     unsigned long long relattn_gqa;    /* of the calls, on chain_relattn_coop4.comp (a KV head's heads a workgroup) */
+    unsigned long long relattn_t;       /* of the prompt calls, those on chain_relattn_coop5.comp */
+    unsigned long long relattn_cold;    /* the cold parts merged in (vkc_relattn_cold) */
+    unsigned long long relattn_ranges;  /* a global layer's positions in ranges (coop5's, merged) */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* A chain's frame failed and the chain turns itself off: the device lost only when it said so; a frame refused for

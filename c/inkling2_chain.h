@@ -324,6 +324,7 @@ static Ink2Chain *ink2c_setup(Model *m) {
     ch->tried = 1;
     Cfg *c = &m->c; int L = c->n_layers, D = c->hidden, CK = c->conv_k, dr = c->d_rel, E = c->n_experts;
     if (!ink2c_geometry_ok(m, 1)) return NULL;
+    vkc_relattn_t_ready();   /* chain_relattn_coop5.comp's probe, here outside every frame */
     if (!vkc_sconv_ready() || !vkc_relattn_ready() || !vkc_ink2_ready()) {
         fprintf(stderr, "[VK] inkling2 chain: chain_sconv.spv, chain_relattn.spv or chain_ink2.spv is missing; per-matrix path\n");
         return NULL;
