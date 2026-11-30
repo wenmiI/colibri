@@ -3621,9 +3621,10 @@ static int g_relattn_kv16;   /* vkc_relattn_kv16: the rings' K and V float16 */
 static int g_relattn_kv8;    /* vkc_relattn_kv8: int8 with a scale a row (before kv16 where both are set) */
 static int g_relattn_kv4;    /* vkc_relattn_kv4: int4 with a scale a group of 32 (before kv8 and kv16) */
 /* chain_relattn_coop.comp (vkc_relattn's prompt rows on the matrix units): a pipeline per (hd 64 or 128, the ring's form) */
-static struct { VkShaderModule mod; VkPipeline pipe[2][4]; int tried, ptried[2][4]; } g_kcoop[2], g_kcoop2[2];
+static struct { VkShaderModule mod; VkPipeline pipe[2][4]; int tried, ptried[2][4]; } g_kcoop[2], g_kcoop2[2], g_kcoop3[2];
 #define KCOOP (g_kcoop[g_kd])
 #define KCOOP2 (g_kcoop2[g_kd])
+#define KCOOP3 (g_kcoop3[g_kd])
 /* chain_relattn_dec.comp (vkc_relattn's split decode): a pipeline per (G, the ring's form) */
 static struct { VkShaderModule mod; VkPipeline pipe[4][4][8]; int tried, ptried[4][4][8]; } g_kdec[2];
 #define KDEC (g_kdec[g_kd])
@@ -3800,6 +3801,9 @@ static void kx_shutdown(void) {
     for (int k = 0; k < 2; k++) for (int f = 0; f < 4; f++) if (KCOOP2.pipe[k][f]) vkDestroyPipeline(KC.dev, KCOOP2.pipe[k][f], NULL);
     if (KCOOP2.mod) vkDestroyShaderModule(KC.dev, KCOOP2.mod, NULL);
     memset(&KCOOP2, 0, sizeof KCOOP2);
+    for (int k = 0; k < 2; k++) for (int f = 0; f < 4; f++) if (KCOOP3.pipe[k][f]) vkDestroyPipeline(KC.dev, KCOOP3.pipe[k][f], NULL);
+    if (KCOOP3.mod) vkDestroyShaderModule(KC.dev, KCOOP3.mod, NULL);
+    memset(&KCOOP3, 0, sizeof KCOOP3);
     memset(&KCOOP, 0, sizeof KCOOP);
     if (KDEC.mod) vkDestroyShaderModule(KC.dev, KDEC.mod, NULL);
     memset(&KDEC, 0, sizeof KDEC);
@@ -3995,6 +3999,40 @@ int vkc_relattn_coop2(int on) {
     if (on >= 0) g_relattn_coop2 = on;
     return was;
 }
+/* COLI_VK_RELATTN_COOP3 (on; =0 off): before chain_relattn_coop2.comp, chain_relattn_coop3.comp: a subgroup's 16 rows
+ * its own (Q in registers, its softmax and P V between subgroup barriers), the bias's terms on the matrix units, at
+ * subgroups of 64 and d_rel 16 at most. RX 9060 XT, Inkling-2-Mini, a 1024-row chunk on an int4 ring: see
+ * docs/ENVIRONMENT.md */
+static int g_relattn_coop3 = -1;
+int vkc_relattn_coop3(int on) {
+    if (g_relattn_coop3 < 0) { const char *e = getenv("COLI_VK_RELATTN_COOP3"); g_relattn_coop3 = !(e && *e == '0'); }
+    int was = g_relattn_coop3;
+    if (on >= 0) g_relattn_coop3 = on;
+    return was;
+}
+static VkPipeline kcoop3_pipe(int hd, int kvf) {
+    const int k = hd == 128, sg = KC.core.coop_sg;
+    if ((hd != 64 && hd != 128) || kvf < 0 || kvf > 3 || sg != 64 || !vkc_ready()) return VK_NULL_HANDLE;
+    if (KCOOP3.pipe[k][kvf] || KCOOP3.ptried[k][kvf]) return KCOOP3.pipe[k][kvf];
+    KCOOP3.ptried[k][kvf] = 1;
+    if (kc_shared_limit() < 44 * 1024) return VK_NULL_HANDLE;
+    if (!KCOOP3.tried) { KCOOP3.tried = 1; KCOOP3.mod = load_module(KC.core.spv_path, "chain_relattn_coop3.spv"); }
+    if (!KCOOP3.mod) return VK_NULL_HANDLE;
+    int32_t sv[4] = {hd, sg, kvf, 16};
+    VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    VkSpecializationInfo si = {4, me, sizeof sv, sv};
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
+        .requiredSubgroupSize = (uint32_t)sg};
+    VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &rss,
+                  .flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = KCOOP3.mod, .pName = "main",
+                  .pSpecializationInfo = &si}, .layout = KC.pl};
+    host_first();
+    if (chain_pipe(&ci, &KCOOP3.pipe[k][kvf]) != VK_SUCCESS) KCOOP3.pipe[k][kvf] = VK_NULL_HANDLE;
+    return KCOOP3.pipe[k][kvf];
+}
 static VkPipeline kcoop2_pipe(int hd, int kvf) {
     const int k = hd == 128, sg = KC.core.coop_sg;
     if ((hd != 64 && hd != 128) || kvf < 0 || kvf > 3 || (sg != 32 && sg != 64) || !vkc_ready()) return VK_NULL_HANDLE;
@@ -4083,8 +4121,12 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
     {
         const int kvf = g_relattn_kv4 ? 3 : g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
         const int al = kvf >= 2 ? !p->k_off && !p->v_off : kvf == 1 ? p->k_off % 2 == 0 && p->v_off % 2 == 0 : 1;
-        VkPipeline cp = S >= 64 && p->d_rel <= 16 && al && vkc_relattn_coop(-1) && vkc_relattn_coop2(-1) ? kcoop2_pipe(p->hd, kvf) : VK_NULL_HANDLE;
-        if (cp) KC.st.relattn_coop2++;
+        VkPipeline cp = S >= 64 && p->d_rel <= 16 && al && vkc_relattn_coop(-1) && vkc_relattn_coop3(-1) ? kcoop3_pipe(p->hd, kvf) : VK_NULL_HANDLE;
+        if (cp) KC.st.relattn_coop3++;
+        if (!cp) {
+            cp = S >= 64 && p->d_rel <= 16 && al && vkc_relattn_coop(-1) && vkc_relattn_coop2(-1) ? kcoop2_pipe(p->hd, kvf) : VK_NULL_HANDLE;
+            if (cp) KC.st.relattn_coop2++;
+        }
         if (!cp) cp = S >= 64 && p->d_rel <= 32 && al && vkc_relattn_coop(-1) ? kcoop_pipe(p->hd, kvf) : VK_NULL_HANDLE;
         if (cp) {
             rr = attn_slice_rows(S, npos - S, (double)p->H * p->hd, 64, p->H);   /* whole blocks of 64 rows a slice */

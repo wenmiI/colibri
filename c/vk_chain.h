@@ -471,6 +471,7 @@ int  vkc_relattn_dec4(int on);   /* COLI_VK_RELATTN_DEC4: an int4 ring's one-row
  * mode 0's to f16 rounding; returns the setting before, on -1 only reads it */
 int  vkc_relattn_coop(int on);
 int  vkc_relattn_coop2(int on);   /* COLI_VK_RELATTN_COOP2 (on): the one-pass kernel, chain_relattn_coop2.comp */
+int  vkc_relattn_coop3(int on);   /* COLI_VK_RELATTN_COOP3 (on): a subgroup's rows its own, chain_relattn_coop3.comp */
 /* Inkling-2's ops (chain_ink2.comp, made on first use; inkling2_chain.h):
  *   vkc_ink2_mix   the attention residuals' mix of nb block states (b_off + s*b_row + e*D) and
  *                  the partial stream (x_off + s*x_row), each RMS-normalised without a weight,
@@ -977,6 +978,7 @@ typedef struct {
     unsigned long long relattn_dec4;   /* of them, an int4 ring's one-row steps on chain_relattn_dec4.comp */
     unsigned long long relattn_coop;   /* Inkling prompt slices on chain_relattn_coop.comp */
     unsigned long long relattn_coop2;  /* of the calls, on chain_relattn_coop2.comp (one pass) */
+    unsigned long long relattn_coop3;  /* of the calls, on chain_relattn_coop3.comp (a subgroup's rows) */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* A chain's frame failed and the chain turns itself off: the device lost only when it said so; a frame refused for

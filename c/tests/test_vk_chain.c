@@ -923,24 +923,26 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
     }
     /* the matrix units (chain_relattn_coop.comp, vkc_relattn_coop) on the float32 ring: within f16's rounding of the
      * reference, on a device with cooperative matrices (where it does not run, nothing is checked) */
-    /* both kernels: chain_relattn_coop2.comp (one pass; d_rel <= 16) and chain_relattn_coop.comp (two) */
+    /* the three kernels: chain_relattn_coop3.comp (a subgroup's rows; d_rel <= 16, subgroups of 64),
+     * chain_relattn_coop2.comp (one pass; d_rel <= 16) and chain_relattn_coop.comp (two) */
     if (S >= 64 && dr <= 32 && (hd == 64 || hd == 128))
-        for (int k2 = 1; k2 >= 0; k2--) {
+        for (int kk = 3; kk >= 1; kk--) {
             vkc_relattn_coop(1);
-            const int w2 = vkc_relattn_coop2(k2);
+            const int w3 = vkc_relattn_coop3(kk == 3), w2 = vkc_relattn_coop2(kk >= 2);
             VkcStats c0; vkc_stats(&c0);
             vkc_begin(); int okc = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
             VkcStats c1; vkc_stats(&c1);
-            vkc_relattn_coop2(w2);
+            vkc_relattn_coop2(w2); vkc_relattn_coop3(w3);
             vkc_relattn_coop(0);
-            const int ran2 = c1.relattn_coop2 > c0.relattn_coop2;
-            if (k2 && !ran2) continue;   /* d_rel past 16, or no pipeline: the two-pass kernel below */
+            const int ran3 = c1.relattn_coop3 > c0.relattn_coop3, ran2 = c1.relattn_coop2 > c0.relattn_coop2;
+            if ((kk == 3 && !ran3) || (kk == 2 && !ran2)) continue;   /* d_rel past 16, or no pipeline: the next kernel */
             if (c1.relattn_coop > c0.relattn_coop) {
+                const char *nm = ran3 ? "3" : ran2 ? "2" : "";
                 double ec = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
-                CHECK(okc && ec < 5e-3, "relattn coop%s S %d pos %d window %d hd %d heads %d/%d: err %.2e", ran2 ? "2" : "", S,
+                CHECK(okc && ec < 5e-3, "relattn coop%s S %d pos %d window %d hd %d heads %d/%d: err %.2e", nm, S,
                       pos_base, window, hd, H, KVH, ec);
                 printf("  relattn coop%s S %d pos %d window %d hd %d sink %d: err %.2e against float32's reference\n",
-                       ran2 ? "2" : "", S, pos_base, window, hd, sink, ec);
+                       nm, S, pos_base, window, hd, sink, ec);
             }
         }
     /* the ring in int8 with a scale a row (vkc_relattn_kv8, kv8.h; its offsets 0): mode 0 and the tiles the same bits
