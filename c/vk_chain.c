@@ -128,6 +128,7 @@ typedef struct {
     int moe_xs, moe_xs_bd; uint8_t moe_tried[2][10];          /* their largest staging floats (0: the device cannot); made once asked for */
     VkPipeline moe_f[3][10]; uint8_t moe_f_tried[3][10];      /* chain_moe.comp for one of our formats (FMTC 1, 2, 4), by staging size */
     VkShaderModule mod_moe_gv; VkPipeline moe_gv[3][10]; uint8_t moe_gv_tried[3][10];   /* chain_moe_gv.comp: a decode's passes in our formats */
+    VkShaderModule mod_moe_nv; VkPipeline moe_nv[16][2]; uint8_t moe_nv_tried[16][2], moe_nv_mod_tried;   /* chain_moe_nv.comp, by (words a lane, pass) */
     VkPipeline moe_gvq[10][17]; uint8_t moe_gvq_tried[10][17];   /* its int4 fast path (HQ), by staging and steps a lane */
     VkShaderModule mod_moe_i8; VkPipeline moe_i8[10]; uint8_t moe_i8_tried[10];   /* chain_moe_i8.spv, by its codes' size */
     struct { int8_t i8, b; uint8_t tg, td, tried; VkPipeline p; } moe_bt[32]; int moe_nbt;   /* the block formats' of one layer's types (BTG, BTD) */
@@ -3217,6 +3218,28 @@ int vkc_prewarm(const VkcPrewarm *pw) {
     return n;
 }
 int vkc_moe_ready(void) { return vkc_ready() && moe_build(); }
+/* chain_moe_nv.comp (COLI_VK_MOE_NV, on; =0 off): a decode step's gate+up (v 0: a row at a time) and down (v 1: two)
+ * where both of a layer's matrices are NVFP4, for rows of n inputs (words a lane: n / 64 blocks of 9 words over the 64
+ * lanes of a subgroup, which the pipeline requires). RX 9060 XT, Inkling-2-Mini: see docs/ENVIRONMENT.md */
+static VkPipeline make_coop_pipe(VkShaderModule mod, const int32_t *sv, int n);
+static int g_moe_nv = -1;
+int vkc_moe_nv(int on) {
+    if (g_moe_nv < 0) { const char *e = getenv("COLI_VK_MOE_NV"); g_moe_nv = !(e && *e == '0'); }
+    int was = g_moe_nv;
+    if (on >= 0) g_moe_nv = on;
+    return was;
+}
+static VkPipeline moe_nv_pipe(int v, int n) {
+    const int on = vkc_moe_nv(-1);
+    const int nw = (n / 64 * 9 + 63) / 64;
+    if (!on || n % 64 || nw < 1 || nw > 15 || KC.core.coop_sg != 64) return VK_NULL_HANDLE;
+    if (KC.moe_nv[nw][v] || KC.moe_nv_tried[nw][v]) return KC.moe_nv[nw][v];
+    KC.moe_nv_tried[nw][v] = 1;
+    if (!KC.mod_moe_nv && !KC.moe_nv_mod_tried) { KC.moe_nv_mod_tried = 1; KC.mod_moe_nv = load_module(KC.core.spv_path, "chain_moe_nv.spv"); }
+    if (!KC.mod_moe_nv) return VK_NULL_HANDLE;
+    int32_t sv[2] = {nw, v ? 2 : 1};
+    return KC.moe_nv[nw][v] = make_coop_pipe(KC.mod_moe_nv, sv, 2);
+}
 int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBuf *y, const VkcMoe *p) {
     KC.kind = PK_MOE;
     int sn = p->stage_n ? p->stage_n : p->D > p->I ? p->D : p->I;
@@ -3278,6 +3301,27 @@ int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBu
     VkcBind bt = tabbuf ? (VkcBind){tabbuf, 0, 0, 0} : B(NULL, 0);
     VkcBind bd[7] = {B(x, 0), B(ids, 0), B(w, 0), B(table, 0), B(hid, 1), B(NULL, 0), bt};
     uint32_t gx, gy;
+    /* NVFP4 both passes: chain_moe_nv.comp's, the sum below as before */
+    VkPipeline nv0 = p->blocks && p->gfmt == 140 && p->dfmt == 140 ? moe_nv_pipe(0, p->D) : VK_NULL_HANDLE,
+               nv1 = nv0 ? moe_nv_pipe(1, p->I) : VK_NULL_HANDLE;
+    if (nv0 && nv1) {
+        VkcBind bn[5] = {B(x, 0), B(ids, 0), B(w, 0), B(table, 0), B(hid, 1)};
+        /* 8 rows of I a workgroup, 16 of D: more workgroups, each with less to do, beat bigger tiles and more rows at
+         * once (RX 9060 XT, Inkling-2-Mini's layer at one row: 128-134 us against 136-154 at 16 and 32 rows, two and four
+         * at once) */
+        const int rp0 = 8, rp1 = 16;
+        pc.rpw = rp0;
+        grid((uint64_t)p->S * p->K * ((p->I + rp0 - 1) / rp0), &gx, &gy);
+        if (!record(nv0, bn, 5, &pc, sizeof pc, gx, gy, 1)) return 0;
+        pc.mode = 1; pc.rpw = rp1;
+        grid((uint64_t)p->S * p->K * ((p->D + rp1 - 1) / rp1), &gx, &gy);
+        if (!record(nv1, bn, 5, &pc, sizeof pc, gx, gy, 1)) return 0;
+        KC.st.moe_nv++;
+        pc.mode = 2;
+        VkcBind bs[7] = {B(NULL, 0), B(ids, 0), B(w, 0), B(table, 0), B(hid, 0), B(y, 1), bt};
+        grid((uint64_t)p->S * ((p->D + 255) / 256), &gx, &gy);
+        return record(mg, bs, 7, &pc, sizeof pc, gx, gy, 1);
+    }
     /* our formats with whole 16-byte rows: chain_moe_gv.comp's passes (a dense GEMV's layout) */
     VkPipeline gvg = !p->blocks ? moe_gv_pipe(p->gfmt, p->D) : VK_NULL_HANDLE;
     VkPipeline gvd = gvg && p->I % 32 == 0 ? moe_gv_pipe(p->dfmt, p->I) : VK_NULL_HANDLE;
@@ -4973,6 +5017,8 @@ void vkc_shutdown(void) {
     for (int f = 0; f < 3; f++) for (int b = 0; b < 10; b++) if (KC.moe_gv[f][b]) vkDestroyPipeline(KC.dev, KC.moe_gv[f][b], NULL);
     for (int b = 0; b < 10; b++) for (int q = 0; q < 17; q++) if (KC.moe_gvq[b][q]) vkDestroyPipeline(KC.dev, KC.moe_gvq[b][q], NULL);
     if (KC.mod_moe_gv) vkDestroyShaderModule(KC.dev, KC.mod_moe_gv, NULL);
+    for (int w = 0; w < 16; w++) for (int v = 0; v < 2; v++) if (KC.moe_nv[w][v]) vkDestroyPipeline(KC.dev, KC.moe_nv[w][v], NULL);
+    if (KC.mod_moe_nv) vkDestroyShaderModule(KC.dev, KC.mod_moe_nv, NULL);
     if (KC.mod_gemm) vkDestroyShaderModule(KC.dev, KC.mod_gemm, NULL);
     if (KC.mod_dnrec) vkDestroyShaderModule(KC.dev, KC.mod_dnrec, NULL);
     for (int i = 0; i < KC.nfa; i++) vkDestroyPipeline(KC.dev, KC.fa[i], NULL);
