@@ -440,7 +440,9 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m) {
         vkc_free(ch->kc[i]); vkc_free(ch->vc[i]); ch->kc[i] = ch->vc[i] = NULL;
         int cap = kv_ring_rows(c, i, m->max_t), hd = L_HD(c, i), KV = L_KV(c, i);
         ch->cap[i] = cap;
-        ch->dlo[i] = 0; ch->dhi[i] = cap < m->max_t ? m->max_t : m->kv_len;   /* a ring: every row; else the positions held */
+        /* the positions the host holds go up at the next forward: a ring's last cap of them (all its slots held
+         * something before only past cap positions; a fresh engine's 40 rings of 1024 rows went up packed for nothing) */
+        ch->dlo[i] = cap < m->max_t && m->kv_len > cap ? m->kv_len - cap : 0; ch->dhi[i] = m->kv_len;
         size_t nb = ch->kvh == 3 ? (size_t)KV * cap * (hd / 2 + hd / 8) : ch->kvh == 2 ? (size_t)KV * cap * (hd + 4) :
                     (size_t)KV * cap * hd * (ch->kvh ? 2 : sizeof(float));
         ch->kc[i] = ink2c_dev_buf(nb);
