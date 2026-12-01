@@ -3236,20 +3236,36 @@ size_t vkt_give_back(size_t bytes) {
     if (nb <= 0) return 0;
     uint64_t *bb = calloc((size_t)nb, sizeof *bb); double *hp = calloc((size_t)nb, 2 * sizeof *hp); uint8_t *pick = calloc((size_t)nb, 1);
     int *left = calloc((size_t)nb, sizeof *left);   /* the experts that left each block */
-    if (!bb || !hp || !pick || !left) { free(bb); free(hp); free(pick); free(left); return 0; }
+    int *cnt = calloc((size_t)nb, sizeof *cnt);     /* the experts below that would leave each block */
+    if (!bb || !hp || !pick || !left || !cnt) { free(bb); free(hp); free(pick); free(left); free(cnt); return 0; }
     coli_vk_tier_pool_blocks(bb, nb);
     const size_t n = (size_t)T.c.layers * T.c.experts;
     for (int k = 0; k < nb; k++) { hp[2 * k] = 0; hp[2 * k + 1] = k; }
+    /* A block that cannot empty is never picked: the streaming slots' blocks, and those of an expert left where it is
+     * (an extra layer's, or one not resident). With no expert in them to score they were the coldest, picked first
+     * and kept: a 275K-token prompt's K/V mirrors asked 256 MiB at a time and got 0 B, a dozen times, the mirrors staying
+     * at 131072 positions while the tier held 10.2 GiB. */
+    for (int i = 0; i < T.st_n; i++) {
+        int blk[6], m = T.st[i].ex ? coli_vk_xb_expert_blocks(T.st[i].ex, blk, 6) : 0;
+        for (int j = 0; j < m; j++) if (blk[j] >= 0 && blk[j] < nb) pick[blk[j]] = 2;
+    }
     for (size_t i = 0; i < n; i++) {
         VSlot *v = &T.s[i];
-        if (v->state != VS_RESIDENT || v->dev != 0 || !v->ex || v->host || kind_of((int)(i / T.c.experts))) continue;
-        if (!T.full && v->hex && v->hex != v->ex) continue;   /* the loan's copies: their blocks go first, at no cost */
+        if (v->dev != 0 || !v->ex || v->host) continue;
         int blk[6], m = coli_vk_xb_expert_blocks(v->ex, blk, 6);
+        const int out = v->state == VS_RESIDENT && !kind_of((int)(i / T.c.experts));
+        for (int j = 0; j < m; j++) if (blk[j] >= 0 && blk[j] < nb) { if (out) cnt[blk[j]]++; else pick[blk[j]] = 2; }
+        if (!out || (!T.full && v->hex && v->hex != v->ex)) continue;   /* the loan's copies: their blocks go first, at no cost */
         for (int j = 0; j < m; j++) if (blk[j] >= 0 && blk[j] < nb) hp[2 * blk[j]] += 1.0 + (double)score(v);
     }
     qsort(hp, (size_t)nb, 2 * sizeof *hp, gb_cmp_heat);
     uint64_t got = 0;
-    for (int q = 0; q < nb && got < bytes; q++) { const int k = (int)hp[2 * q + 1]; if (bb[k]) { pick[k] = 1; got += bb[k]; } }
+    for (int q = 0; q < nb && got < bytes; q++) {
+        const int k = (int)hp[2 * q + 1];
+        if (bb[k] && cnt[k] && !pick[k]) { pick[k] = 1; got += bb[k]; }
+    }
+    for (int k = 0; k < nb; k++) if (pick[k] == 2) pick[k] = 0;   /* the blocks kept: not picked */
+    free(cnt);
     int moved = 0, out = 0, *outs = malloc((size_t)n * sizeof *outs);   /* the experts out of the tier */
     for (size_t i = 0; i < n && got; i++) {
         VSlot *v = &T.s[i];
