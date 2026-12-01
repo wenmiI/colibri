@@ -566,6 +566,7 @@ typedef struct { VkcBuf *cnt, *amap, *items, *etab, *aux, *hid, *yk, *x16; } Vkc
 int vkc_moe_rows_ready(int gfmt, int dfmt);
 int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r, VkcBuf *y, const VkcMoe *p);
 void vkc_moe_rows_free(VkcMoeRows *r);
+int  vkc_moe_rows_wide_ready(int gfmt, int dfmt);   /* both passes have the matrix units' wider item (qmatmul_grp*_bdcw) */
 /* The pipelines vk_chain.c otherwise makes at first use, made now, while the device still
  * has room: the block formats' GEMV and tiled GEMM for the ggml types in `types` (bit t for
  * format 100 + t), chain_moe's pipeline (moe 1: colibri's formats, 2: the block formats'),

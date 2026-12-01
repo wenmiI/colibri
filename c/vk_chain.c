@@ -3439,6 +3439,13 @@ static VkPipeline grpw_pipe(int v, int t) {
     }
     return KC.grpw[v][t];
 }
+/* both passes of a layer of these formats have the wider item and it was measured faster than the floats with the host
+ * pool's experts read over PCIe: NVFP4 and Q8_0 (Inkling-2-Mini's; vk_dmoe.h keeps such layers off the floats' GEMMs). The
+ * other types keep the pool's rule (Qwen3.8's IQ2_XS measured faster in floats with most of a layer in the pool). */
+int vkc_moe_rows_wide_ready(int gfmt, int dfmt) {
+    const int g = gfmt - 100, d = dfmt - 100;
+    return vkc_ready() && (g == 40 || g == 8) && (d == 40 || d == 8) && grpw_pipe(1, g) && grpw_pipe(0, d);
+}
 /* the wider item's tall form for pass v (qmatmul_grp*_bdcw_t.spv, 128 rows by 128 decoded rows; NVFP4 only): an
  * expert's rows by 128 first, each weight decoded once for 128 rows, not 64, the rest in the wider item; made on first
  * use. COLI_VK_GRP_TALL=0 never. RX 9060 XT: see docs/ENVIRONMENT.md */

@@ -825,6 +825,10 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
          * PCIe too, and with a few of them there they were much faster (RX 9060 XT, Inkling-2-Mini Q4_K_XL, 286 of 3072
          * experts in the pool, a 15310-token prompt: 36.1 s in floats, 22.8 s on the matrix units) */
         m.floats = vkt_host_pool_on() && !(d->stg_on && d->full[i]) && (!d->poolh || d->poolh[i]);   /* staged: VRAM */
+        /* formats with the matrix units' wider item (qmatmul_grp*_bdcw: NVFP4, Q8_0) keep it whatever the pool holds: with
+         * Inkling-2-Mini UD-Q4_K_XL's pool past a third of layers 18 and 23 (56 and 47 of 128, more once a give-back moved
+         * experts there) the floats took them, far slower (RX 9060 XT, a 15310-token prompt served: 10.0-10.1 s against 9.3) */
+        if (m.floats && vkc_moe_rows_wide_ready(m.gfmt, m.dfmt)) m.floats = 0;
         {   /* COLI_VK_DMOE_FLOATS: 0 never the floats' GEMMs (the matrix units read the pool's few over PCIe), 1 always */
             static int fo = -2;
             if (fo == -2) { const char *e = getenv("COLI_VK_DMOE_FLOATS"); fo = e && *e ? atoi(e) : -1; }
