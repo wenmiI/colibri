@@ -1085,6 +1085,39 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
             CHECK(oks && es4 < 0.25 && a1.relattn_dec > a0.relattn_dec, "relattn KV4 dec S %d pos %d hd %d: err %.2e (%s)",
                   S, pos_base, hd, es4, a1.relattn_dec > a0.relattn_dec ? "ran" : "did not run");
         }
+        /* a decode step by parts (vkc_relattn_dec_part, a global layer past its mirror): the ring from tmin, the positions
+         * before it from a cold buffer of their own (position t at row t), joined once: the whole attention again */
+        if (S <= 8 && window == 0 && pos_base >= 256 && H / KVH <= 4 && hd <= 128 && hd % 32 == 0 && dr <= 16) {
+            const int tmin = pos_base / 2, ccap = tmin;
+            const size_t cq = (size_t)KVH * ccap * hd, cb4 = cq / 2 + cq / 32 * 4;
+            uint8_t *ck = calloc(cb4, 1), *cv = calloc(cb4, 1);
+            for (int hh = 0; hh < KVH; hh++) for (int tt = 0; tt < tmin; tt++) {
+                const size_t rs = ((size_t)hh * cap + tt) * hd, rd = ((size_t)hh * ccap + tt) * hd;
+                memcpy(ck + rd / 2, k4 + rs / 2, (size_t)hd / 2); memcpy(cv + rd / 2, v4 + rs / 2, (size_t)hd / 2);
+                memcpy(ck + cq / 2 + rd / 32 * 4, k4 + nq / 2 + rs / 32 * 4, (size_t)hd / 32 * 4);
+                memcpy(cv + cq / 2 + rd / 32 * 4, v4 + nq / 2 + rs / 32 * 4, (size_t)hd / 32 * 4);
+            }
+            VkcBuf *ckb = vkc_buf(cb4, VKC_UP), *cvb = vkc_buf(cb4, VKC_UP);
+            memcpy(vkc_ptr(ckb), ck, cb4); memcpy(vkc_ptr(cvb), cv, cb4);
+            VkcRelAttn pc = p4; pc.cap = ccap;
+            const int w4b = vkc_relattn_kv4(1), wnb = vkc_relattn_dec(1);
+            VkcBuf *pt = vkc_buf((size_t)S * H * (ncs + 8) * (hd + 2) * 4, VKC_DEV);
+            vkc_relattn_part(pt);
+            const int nr = vkc_relattn_dec_blocks(&p4, pos_base + S - tmin), nc = vkc_relattn_dec_blocks(&pc, tmin), nt = nr + nc;
+            VkcStats a0; vkc_stats(&a0);
+            vkc_begin();
+            int okp = nr > 0 && nc > 0 && vkc_relattn_dec_part(qb, k4b, v4b, sb, rb, pb, tb, &p4, tmin, 0x7fffffff, -1, 0, nt) &&
+                      vkc_relattn_dec_part(qb, ckb, cvb, sb, rb, pb, tb, &pc, 0, tmin, 0, nr, nt) &&
+                      vkc_relattn_dec_join(qb, ob, rb, pb, tb, &p4, nt);
+            vkc_submit(1);
+            VkcStats a1; vkc_stats(&a1);
+            vkc_relattn_part(NULL); vkc_relattn_dec(wnb); vkc_relattn_kv4(w4b);
+            double ep = relerr((float *)vkc_ptr(ob), ref, no, 1e-3);
+            CHECK(okp && a1.relattn_parts >= a0.relattn_parts + 2 && ep < 0.25, "relattn KV4 by parts at %d S %d pos %d hd %d: err %.2e",
+                  tmin, S, pos_base, hd, ep);
+            printf("  relattn KV4 decode by parts at %d S %d pos %d sink %d: err %.2e against float32's reference\n", tmin, S, pos_base, sink, ep);
+            vkc_free(pt); vkc_free(ckb); vkc_free(cvb); free(ck); free(cv);
+        }
         /* chain_relattn_dec4.comp (the integer dot product: a row a workgroup, or a windowless step's up to 4 rows in
          * one) against chain_relattn_dec.comp on the same int4 ring: the int8 query's rounding apart, where the device
          * has the integer dot product */

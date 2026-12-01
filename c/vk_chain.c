@@ -4386,7 +4386,7 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
             if (dp) {
                 /* chain_relattn_dec4.comp: a workgroup a block of KDEC4_CH chunks, so the partials (and the join) count blocks */
                 const int ncd = d4 ? (nc + ch4 - 1) / ch4 : nc;
-                struct { VkcRelAttn a; int s0, mode, nc; } xd = {*p, 0, multi, ncd};
+                struct { VkcRelAttn a; int s0, mode, nc, tmin, tend, cbase, coff; } xd = {*p, 0, multi, ncd, 0, 0x7fffffff, -1, 0};
                 x.nc = ncd;
                 if (!record(dp, b1, 8, &xd, sizeof xd, (uint32_t)p->KVH, (uint32_t)(multi ? 1 : p->S), (uint32_t)ncd)) return 0;
                 KC.st.relattn_dec++;
@@ -4512,6 +4512,48 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
         ok = record(pipe, bd, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)x.a.S, 1);
     }
     return ok;
+}
+
+/* A decode step's attention by parts (a global layer past its mirror: inkling2_chain.h): chain_relattn_dec4.comp over the
+ * positions [tmin, tend) of the ring (cbase -1) or of a cold buffer (position t at row t - cbase, p->cap its rows), each
+ * part's blocks of partials at coff of nc_total in the split's buffer (vkc_relattn_part), then vkc_relattn_dec_join
+ * (chain_relattn.comp's mode 2, the sink with it) over all of them: the whole attention again, each part as parallel as
+ * a decode step's. Before, such a step took chain_relattn_coop5.comp's form for the ring's part and every cold slice, a
+ * workgroup a KV head: 3.7 tok/s 300000 positions in (RX 9060 XT, Inkling-2-Mini). vkc_relattn_dec_blocks: the blocks a
+ * part of npos positions writes; 0 where the parts cannot run (an int4 ring and the integer dot product only). */
+static int dec_part_ok(const VkcRelAttn *p) {
+    return g_relattn_kv4 && g_relattn_part && p->S >= 1 && p->S <= 8 && p->KVH >= 1 && p->H % p->KVH == 0 &&
+           p->H / p->KVH <= 4 && p->hd <= 128 && p->hd % 32 == 0 && p->d_rel <= 16 && !p->k_off && !p->v_off &&
+           vkc_relattn_dec(-1) && vkc_relattn_dec4(-1);
+}
+int vkc_relattn_dec_blocks(const VkcRelAttn *p, int npos) {
+    if (npos <= 0 || !dec_part_ok(p)) return 0;
+    const int ch = dec4_ch((npos + 127) / 128, p->KVH);
+    return (npos + 128 * ch - 1) / (128 * ch);
+}
+int vkc_relattn_dec_part(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *kvs, VkcBuf *r, VkcBuf *relp, VkcBuf *tau, const VkcRelAttn *p,
+                         int tmin, int tend, int cbase, int coff, int nc_total) {
+    KC.kind = PK_ATTN;
+    const int hi = p->pos_base + p->S < tend ? p->pos_base + p->S : tend, npos = hi - tmin;
+    if (npos <= 0) return 1;
+    const int G = p->H / p->KVH, ch = dec4_ch((npos + 127) / 128, p->KVH), nb = (npos + 128 * ch - 1) / (128 * ch);
+    const int multi = p->window <= 0 && p->S > 1 && p->S <= DEC4_MAX_R;
+    if (!dec_part_ok(p) || coff + nb > nc_total ||
+        (size_t)p->S * p->H * nc_total * (p->hd + 2) * sizeof(float) > g_relattn_part->bytes) return 0;
+    VkPipeline d4 = kdec4_pipe(G, ch, multi ? p->S : 1);
+    if (!d4) return 0;
+    struct { VkcRelAttn a; int s0, mode, nc, tmin, tend, cbase, coff; } x = {*p, 0, multi, nc_total, tmin, tend, cbase, coff};
+    VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(g_relattn_part, 1), B(kvs, 0), B(r, 0), B(relp, 0), B(tau, 0)};
+    KC.st.relattn_dec++; KC.st.relattn_dec4++; KC.st.relattn_parts++;
+    return record(d4, bd, 8, &x, sizeof x, (uint32_t)p->KVH, (uint32_t)(multi ? 1 : p->S), (uint32_t)nb);
+}
+int vkc_relattn_dec_join(VkcBuf *q, VkcBuf *o, VkcBuf *r, VkcBuf *relp, VkcBuf *tau, const VkcRelAttn *p, int nc_total) {
+    KC.kind = PK_ATTN;
+    VkPipeline pipe = rel_pipe();
+    if (!pipe || !g_relattn_part) return 0;
+    struct { VkcRelAttn a; int s0, mode, nc; } x = {*p, 0, 2, nc_total};
+    VkcBind bd[8] = {B(q, 0), B(NULL, 0), B(NULL, 0), B(o, 1), B(g_relattn_part, 0), B(r, 0), B(relp, 0), B(tau, 0)};
+    return record(pipe, bd, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)p->S, 1);
 }
 
 /* ---- the decision engines' encoders: chain_enc.comp, made on first use ---- */

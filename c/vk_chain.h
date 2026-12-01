@@ -491,6 +491,14 @@ int  vkc_relattn_t_ready(void);
 void vkc_relattn_split(int tmin, VkcBuf *lse, int lse_off);
 int  vkc_relattn_cold(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *tau, VkcBuf *lse, const VkcRelAttn *p, int c0, int c1,
                       int ccap, int lse_off);
+/* A decode step's attention by parts (S <= VKC_DMOE_ROWS, an int4 ring: vk_chain.c): each part's positions [tmin, tend) of
+ * the ring (cbase -1) or a cold buffer (position t at row t - cbase, p->cap its rows) into the split's partials
+ * (vkc_relattn_part) at block coff of nc_total, then the join over all of them into o. vkc_relattn_dec_blocks: the blocks
+ * a part of npos positions takes (0: no parts here). */
+int  vkc_relattn_dec_blocks(const VkcRelAttn *p, int npos);
+int  vkc_relattn_dec_part(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *kvs, VkcBuf *r, VkcBuf *relp, VkcBuf *tau, const VkcRelAttn *p,
+                          int tmin, int tend, int cbase, int coff, int nc_total);
+int  vkc_relattn_dec_join(VkcBuf *q, VkcBuf *o, VkcBuf *r, VkcBuf *relp, VkcBuf *tau, const VkcRelAttn *p, int nc_total);
 /* Inkling-2's ops (chain_ink2.comp, made on first use; inkling2_chain.h):
  *   vkc_ink2_mix   the attention residuals' mix of nb block states (b_off + s*b_row + e*D) and
  *                  the partial stream (x_off + s*x_row), each RMS-normalised without a weight,
@@ -1005,6 +1013,7 @@ typedef struct {
     unsigned long long relattn_t;       /* of the prompt calls, those on chain_relattn_coop5.comp */
     unsigned long long relattn_cold;    /* the cold parts merged in (vkc_relattn_cold) */
     unsigned long long relattn_ranges;  /* a global layer's positions in ranges (coop5's, merged) */
+    unsigned long long relattn_parts;   /* a decode step's attention parts past the mirror (vkc_relattn_dec_part) */
 } VkcStats;
 void vkc_stats(VkcStats *st);
 /* A chain's frame failed and the chain turns itself off: the device lost only when it said so; a frame refused for

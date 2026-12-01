@@ -912,26 +912,57 @@ static int ink2c_cold_ready(Ink2Chain *ch, Model *m, int v, int upto) {
     ch->cold_hi[v] = upto;
     return 1;
 }
-/* The cold store's positions [0, C) into the attention a's rows in ctx: a slice a submission (its upload in that
- * frame's staging), each merged in by vkc_relattn_cold */
-static int ink2c_cold_attn(Ink2Chain *ch, Model *m, int v, const VkcRelAttn *a, int C) {
-    Cfg *c = &m->c; const int KV = L_KV(c, v), hd = L_HD(c, v), CW = ch->cold_rows;
+/* the cold store's positions [c0, c1) of state layer v into the cold buffers, in a submission of their own (the upload in
+ * that frame's staging) */
+static int ink2c_cold_up(Ink2Chain *ch, Model *m, int v, int c0, int c1) {
+    Cfg *c = &m->c; const int KV = L_KV(c, v), hd = L_HD(c, v), CW = ch->cold_rows, nr = c1 - c0;
     const size_t cb = (size_t)KV * ch->cold_cap * (hd / 2);
-    int ok = 1;
-    for (int c0 = 0; ok && c0 < C; c0 += CW) {
-        const int c1 = C - c0 < CW ? C : c0 + CW, nr = c1 - c0;
-        ok = vkc_submit(0) && vkc_begin();
-        for (int b = 0; b < 2 && ok; b++) {
-            const uint8_t *st = b ? ch->cv[v] : ch->ck[v];
-            VkcBuf *dst = b ? ch->cold_v : ch->cold_k;
-            for (int h = 0; h < KV && ok; h++)
-                ok = vkc_write(dst, (size_t)h * CW * hd / 8, st + ((size_t)h * ch->cold_cap + c0) * (hd / 2), (size_t)nr * (hd / 2)) &&
-                     vkc_write(dst, (size_t)KV * CW * hd / 8 + (size_t)h * CW * hd / 32,
-                               (const float *)(st + cb) + ((size_t)h * ch->cold_cap + c0) * (hd / 32), (size_t)nr * (hd / 32) * sizeof(float));
-        }
-        ok = ok && vkc_relattn_cold(ch->q, ch->cold_k, ch->cold_v, ch->ctx, ch->ts, ch->lse, a, c0, c1, CW, 0);
+    int ok = vkc_submit(0) && vkc_begin();
+    for (int b = 0; b < 2 && ok; b++) {
+        const uint8_t *st = b ? ch->cv[v] : ch->ck[v];
+        VkcBuf *dst = b ? ch->cold_v : ch->cold_k;
+        for (int h = 0; h < KV && ok; h++)
+            ok = vkc_write(dst, (size_t)h * CW * hd / 8, st + ((size_t)h * ch->cold_cap + c0) * (hd / 2), (size_t)nr * (hd / 2)) &&
+                 vkc_write(dst, (size_t)KV * CW * hd / 8 + (size_t)h * CW * hd / 32,
+                           (const float *)(st + cb) + ((size_t)h * ch->cold_cap + c0) * (hd / 32), (size_t)nr * (hd / 32) * sizeof(float));
     }
     return ok;
+}
+/* The cold store's positions [0, C) into the attention a's rows in ctx: a slice a submission, each merged in by
+ * vkc_relattn_cold (a prompt chunk's rows) */
+static int ink2c_cold_attn(Ink2Chain *ch, Model *m, int v, const VkcRelAttn *a, int C) {
+    const int CW = ch->cold_rows;
+    int ok = 1;
+    for (int c0 = 0; ok && c0 < C; c0 += CW) {
+        const int c1 = C - c0 < CW ? C : c0 + CW;
+        ok = ink2c_cold_up(ch, m, v, c0, c1) && vkc_relattn_cold(ch->q, ch->cold_k, ch->cold_v, ch->ctx, ch->ts, ch->lse, a, c0, c1, CW, 0);
+    }
+    return ok;
+}
+/* A decode step's attention past the mirror by parts (vkc_relattn_dec_part): the ring's positions C.., each cold slice's,
+ * every part's partials joined once (vkc_relattn_dec_join), each part spread over the device as a decode step's is.
+ * The prompt's form (the ring's part and each slice on chain_relattn_coop5.comp, a workgroup a KV head) ran a step at
+ * 3.7 tok/s 300000 positions in (RX 9060 XT, Inkling-2-Mini). -1: no parts here (the caller's way). */
+static int ink2c_dec_parts(Ink2Chain *ch, Model *m, int v, const VkcRelAttn *a, int C) {
+    const int CW = ch->cold_rows;
+    VkcRelAttn ac = *a;
+    ac.cap = CW; ac.window = 0;
+    const int nr = vkc_relattn_dec_blocks(a, a->pos_base + a->S - C);
+    int nt = nr;
+    for (int c0 = 0; nr && c0 < C; c0 += CW) {
+        const int k = vkc_relattn_dec_blocks(&ac, C - c0 < CW ? C - c0 : CW);
+        if (!k) return -1;
+        nt += k;
+    }
+    if (!nr || (size_t)a->S * a->H * nt * (a->hd + 2) * sizeof(float) > vkc_bytes(ch->relpart)) return -1;
+    int ok = vkc_relattn_dec_part(ch->q, ch->kc[v], ch->vc[v], ch->kvs, ch->r, ch->prm, ch->ts, a, C, 0x7fffffff, -1, 0, nt), coff = nr;
+    for (int c0 = 0; ok && c0 < C; c0 += CW) {
+        const int c1 = C - c0 < CW ? C : c0 + CW;
+        ok = ink2c_cold_up(ch, m, v, c0, c1) &&
+             vkc_relattn_dec_part(ch->q, ch->cold_k, ch->cold_v, ch->kvs, ch->r, ch->prm, ch->ts, &ac, c0, c1, c0, coff, nt);
+        coff += vkc_relattn_dec_blocks(&ac, c1 - c0);
+    }
+    return ok && vkc_relattn_dec_join(ch->q, ch->ctx, ch->r, ch->prm, ch->ts, a, nt);
 }
 /* the attention from nq (and nk, nv on a global layer, or with a loop pass's messages: sep): o_proj's
  * rows into a, the step's K/V rows into state layer v's cache on the device and into kvd */
@@ -963,9 +994,13 @@ static int ink2c_attention(Ink2Chain *ch, Model *m, int i, int v, int sep, int n
         fprintf(stderr, "[VK] inkling2 chain: the cold store for %d positions of state layer %d failed\n", C, v);
         return 0;
     }
-    if (C) vkc_relattn_split(C, ch->lse, 0);
-    ok = ok && vkc_relattn(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, &a);
-    if (C) { vkc_relattn_split(0, NULL, -1); ok = ok && ink2c_cold_attn(ch, m, v, &a, C); }
+    int parted = 0;   /* a decode step's rows: by parts */
+    if (C && ok && n <= VKC_DMOE_ROWS) { const int r = ink2c_dec_parts(ch, m, v, &a, C); if (r >= 0) { parted = 1; ok = r; } }
+    if (!parted) {
+        if (C) vkc_relattn_split(C, ch->lse, 0);
+        ok = ok && vkc_relattn(ch->q, ch->kc[v], ch->vc[v], ch->ctx, ch->kvs, ch->r, ch->prm, ch->ts, &a);
+        if (C) { vkc_relattn_split(0, NULL, -1); ok = ok && ink2c_cold_attn(ch, m, v, &a, C); }
+    }
     ok = ok && vkc_ew(ch->ctx, ch->ctx, ch->gt, NULL, NULL, &gate);
     if (!ok) return 0;
     /* the step's rows into the cache after the attention read them: the last `cap` of them */

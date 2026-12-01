@@ -22,6 +22,9 @@
 // The int8 queries make the scores approximate to their rounding (llama.cpp quantizes a query to int8 against a
 // quantized K too); the weighted V is exact to fp32.
 // Limits: hd a multiple of 32 and <= 128, d_rel <= 16, G <= 4, R <= 4 (the accumulators: R * G * 8 a thread).
+// By parts (vk_chain.c's vkc_relattn_dec_part, a global layer past its mirror: inkling2_chain.h): positions [tmin, tend)
+// only, their blocks' partials at c + coff, and with cbase >= 0 the K/V from a cold buffer (position t at row t - cbase,
+// cap its rows); mode 2 then joins every part's blocks.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
@@ -50,6 +53,7 @@ layout(push_constant) uniform P {   // chain_relattn_dec.comp's
     int has_sink, sink_off;
     int s0;
     int mode, nc;
+    int tmin, tend, cbase, coff;   // by parts: positions [tmin, tend), a cold buffer's base (-1: the ring), the blocks' offset
 } p;
 
 const float NEG = -3.0e38;
@@ -116,7 +120,7 @@ void main() {
     }
     // the first row's position; with R > 1 there is no window, so t0 is 0 for every row
     const int q0 = p.pos_base + p.s0 + sb, qlast = q0 + R - 1;
-    const int t0 = p.window > 0 ? max(0, q0 - p.window + 1) : 0;
+    const int t0 = max(p.window > 0 ? max(0, q0 - p.window + 1) : 0, p.tmin);
     // the weighted V's lanes: lane L of the workgroup the code word dg = L / 8 (dims 8 dg .. 8 dg + 7) over a
     // sub-chunk's positions 8 n + (L % 8); a cluster's 8 lanes are consecutive in their subgroup, so its adds
     // join the positions
@@ -132,11 +136,11 @@ void main() {
         const int i = 128 * (CH * c + u) + tid, t = t0 + i;
         vec4 sc[R];
         for (int rr = 0; rr < R; rr++) sc[rr] = vec4(NEG);
-        if (t <= qlast) {
+        if (t <= qlast && t < p.tend) {
             float a[PM];
             for (int k = 0; k < PM; k++) a[k] = 0.0;
             if (t < p.pos_base) {
-                const int row = kvh * p.cap + t % p.cap;
+                const int row = kvh * p.cap + (p.cbase >= 0 ? t - p.cbase : t % p.cap);
                 prow[tid] = row;
                 const int b = (row * hd) >> 5, sbs = (p.KVH * p.cap * hd) >> 3;
                 for (int j = 0; j < ng; j++) {   // a group of 32: 16 bytes of codes and a scale
@@ -231,14 +235,15 @@ void main() {
     for (int n = 0; n < PM * 8; n++) acc[n] = subgroupClusteredAdd(acc[n], 8);
     if (ps == 0 && dg < nw) {
         for (int k = 0; k < PM; k++) {
-            const int b = (((p.s0 + sb + k / G) * p.H + kvh * G + k % G) * p.nc + c) * (hd + 2);
+            const int b = (((p.s0 + sb + k / G) * p.H + kvh * G + k % G) * p.nc + c + p.coff) * (hd + 2);
             for (int n = 0; n < 8; n++) o[b + 2 + 8 * dg + n] = acc[k * 8 + n];
         }
     }
     if (tid < PM) {
         const int rr = tid / G, k = tid % G;
-        const int b = (((p.s0 + sb + rr) * p.H + kvh * G + k) * p.nc + c) * (hd + 2);
-        const bool any = t0 + 128 * CH * c <= q0 + rr;   // the block holds one of the row's positions
+        const int b = (((p.s0 + sb + rr) * p.H + kvh * G + k) * p.nc + c + p.coff) * (hd + 2);
+        const int tb0 = t0 + 128 * CH * c;
+        const bool any = tb0 <= q0 + rr && tb0 < p.tend;   // the block holds one of the row's positions
         o[b] = any ? mr[rr][k] : NEG;
         o[b + 1] = any ? lr[rr][k] : 0.0;
     }
