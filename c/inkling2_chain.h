@@ -1007,9 +1007,15 @@ static void ink2c_kv_down(Ink2Chain *ch, Model *m, int v, int n, int pb, const f
  * theirs, and ink2c_forward for all before it returns. INK2_CHAIN_KV_ASYNC=0: in line, as before. */
 typedef struct { Ink2Chain *ch; Model *m; int v, n, pb; const float *kv; size_t vstride; } Ink2KvJob;
 #define INK2C_KVQ (4 * MAXL)
+/* INK2_CHAIN_KV_THREADS (4): the workers. A layer's rows are its own arrays of the host's cache and a layer has one job
+ * at most in the queue (its next is posted after ink2c_kv_wait(v)), so they share the queue in any order. One worker
+ * left the end of every forward waiting ~60 ms for the last chunk's 48 copies (12.6 MB each at 1536 rows), the device
+ * idle; four ~40 ms (RX 9060 XT, a 15310-token prompt served in five forwards: 293-300 -> 182-201 ms of it; the copies
+ * are bound by the memory's bandwidth more than by the threads). */
+#define INK2C_KVW_MAX 8
 static struct {
-    pthread_t th; pthread_mutex_t mx; pthread_cond_t cv, done;
-    Ink2KvJob q[INK2C_KVQ]; unsigned head, tail;
+    pthread_t th[INK2C_KVW_MAX]; pthread_mutex_t mx; pthread_cond_t cv, done;
+    Ink2KvJob q[INK2C_KVQ]; unsigned head, tail, ndone;   /* taken, posted, done */
     int pending[MAXL], state;   /* state 0 not started, 1 on, -1 off */
 } g_ink2kv = {.mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER};
 static void *ink2c_kvw_main(void *arg) {
@@ -1017,20 +1023,27 @@ static void *ink2c_kvw_main(void *arg) {
     pthread_mutex_lock(&g_ink2kv.mx);
     for (;;) {
         while (g_ink2kv.head == g_ink2kv.tail) pthread_cond_wait(&g_ink2kv.cv, &g_ink2kv.mx);
-        Ink2KvJob j = g_ink2kv.q[g_ink2kv.head % INK2C_KVQ];
+        Ink2KvJob j = g_ink2kv.q[g_ink2kv.head++ % INK2C_KVQ];
         pthread_mutex_unlock(&g_ink2kv.mx);
         ink2c_kv_down(j.ch, j.m, j.v, j.n, j.pb, j.kv, j.vstride);
         pthread_mutex_lock(&g_ink2kv.mx);
-        g_ink2kv.head++; g_ink2kv.pending[j.v]--;
+        g_ink2kv.ndone++; g_ink2kv.pending[j.v]--;
         pthread_cond_broadcast(&g_ink2kv.done);
     }
     return NULL;
 }
 static void ink2c_kv_post(Ink2Chain *ch, Model *m, int v, int n, int pb, const float *kv, size_t vstride) {
     if (g_ink2kv.state == 0) {
-        const char *e = getenv("INK2_CHAIN_KV_ASYNC");
-        g_ink2kv.state = (e && *e == '0') || pthread_create(&g_ink2kv.th, NULL, ink2c_kvw_main, NULL) ? -1 : 1;
-        if (g_ink2kv.state > 0) pthread_detach(g_ink2kv.th);
+        const char *e = getenv("INK2_CHAIN_KV_ASYNC"), *t = getenv("INK2_CHAIN_KV_THREADS");
+        int nt = t && *t ? atoi(t) : 4, made = 0;
+        if (nt < 1) nt = 1;
+        if (nt > INK2C_KVW_MAX) nt = INK2C_KVW_MAX;
+        if (!(e && *e == '0'))
+            for (int k = 0; k < nt; k++) {
+                if (pthread_create(&g_ink2kv.th[k], NULL, ink2c_kvw_main, NULL)) break;
+                pthread_detach(g_ink2kv.th[k]); made++;
+            }
+        g_ink2kv.state = made ? 1 : -1;
     }
     if (g_ink2kv.state < 0 || v < 0 || v >= MAXL) { ink2c_kv_down(ch, m, v, n, pb, kv, vstride); return; }
     pthread_mutex_lock(&g_ink2kv.mx);
@@ -1044,7 +1057,7 @@ static void ink2c_kv_post(Ink2Chain *ch, Model *m, int v, int n, int pb, const f
 static void ink2c_kv_wait(int v) {
     if (g_ink2kv.state <= 0) return;
     pthread_mutex_lock(&g_ink2kv.mx);
-    while (v < 0 ? g_ink2kv.head != g_ink2kv.tail : g_ink2kv.pending[v] > 0) pthread_cond_wait(&g_ink2kv.done, &g_ink2kv.mx);
+    while (v < 0 ? g_ink2kv.ndone != g_ink2kv.tail : g_ink2kv.pending[v] > 0) pthread_cond_wait(&g_ink2kv.done, &g_ink2kv.mx);
     pthread_mutex_unlock(&g_ink2kv.mx);
 }
 /* the MoE output of layer i, state layer v (the host's routed sum) joining the stream: x = res + sconv(mo) */
