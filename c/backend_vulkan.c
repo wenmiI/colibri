@@ -1619,8 +1619,18 @@ int coli_vk_init(const char *spv_path) {
     vkGetPhysicalDeviceQueueFamilyProperties(G.phys, &nq, NULL);
     VkQueueFamilyProperties qf[16]; if (nq > 16) nq = 16;
     vkGetPhysicalDeviceQueueFamilyProperties(G.phys, &nq, qf);
+    /* The main queue: a compute-only family where the device has one (RADV's async compute rings), else the first
+     * with compute. On the graphics ring a desktop drawn on the same card waited behind every submission: a
+     * compositor's frame copy on an RX 9060 XT, idle 0.4 ms, took a median 8 ms and up to 830 ms while Inkling-2-Mini
+     * read a 15K-token prompt, a quarter of the frames late. COLI_VK_QUEUE=graphics keeps the first family. */
     G.qfam = UINT32_MAX;
-    for (uint32_t i = 0; i < nq; i++)
+    {
+        const char *qe = getenv("COLI_VK_QUEUE");
+        const int gfx = qe && (!strcmp(qe, "graphics") || !strcmp(qe, "gfx"));
+        for (uint32_t i = 0; i < nq && !gfx; i++)
+            if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { G.qfam = i; break; }
+    }
+    for (uint32_t i = 0; i < nq && G.qfam == UINT32_MAX; i++)
         if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { G.qfam = i; break; }
     if (G.qfam == UINT32_MAX) { fprintf(stderr, "[VK] no compute queue\n"); return 0; }
 
