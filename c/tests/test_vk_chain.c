@@ -925,8 +925,10 @@ static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int
      * reference, on a device with cooperative matrices (where it does not run, nothing is checked) */
     /* the three kernels: chain_relattn_coop3.comp (a subgroup's rows; d_rel <= 16, subgroups of 64),
      * chain_relattn_coop2.comp (one pass; d_rel <= 16) and chain_relattn_coop.comp (two) */
-    if (S >= 64 && dr <= 32 && (hd == 64 || hd == 128))
-        for (int kk = 5; kk >= 1; kk--) {   /* 4: chain_relattn_coop4.comp (a KV head's three heads a workgroup); 5: coop5 */
+    /* (a short prompt on a long context: coop5 alone, from 9 rows) */
+    const int short5 = S > 8 && S < 64 && window == 0 && pos_base + S >= 16384;
+    if ((S >= 64 || short5) && dr <= 32 && (hd == 64 || hd == 128))
+        for (int kk = 5; kk >= (short5 ? 5 : 1); kk--) {   /* 4: chain_relattn_coop4.comp (a KV head's three heads a workgroup); 5: coop5 */
             vkc_relattn_coop(1);
             const int w5 = vkc_relattn_t(kk == 5);
             const int w4 = vkc_relattn_gqa(kk == 4), w3 = vkc_relattn_coop3(kk >= 3), w2 = vkc_relattn_coop2(kk >= 2);
@@ -1227,6 +1229,7 @@ static void test_relattn_tiles(void) {
     test_relattn_h(77, 90, 0, 167, 128, 16, 1024, 0, 24, 8);       /* coop5: no sink, rows that end a tile short */
     test_relattn_h(77, 1500, 0, 1577, 128, 16, 1024, 0, 24, 8);    /* coop5's split, no sink, a tile short */
     test_relattn_h(192, 5000, 0, 5192, 128, 16, 1024, 1, 24, 8);   /* coop5's ranges (a small budget) and split */
+    test_relattn_h(40, 17000, 0, 17040, 128, 16, 1024, 1, 24, 8);  /* coop5: a short prompt on a long context */
     test_relattn_h(96, 50, 0, 256, 64, 16, 64, 0, 8, 2);           /* the same at hd 64, no sink */
     test_relattn_h(45, 200, 64, 64, 128, 16, 64, 0, 3, 1);         /* t0 sliding by one a row, a wrapped ring */
     test_relattn_h(29, 5, 0, 64, 24, 4, 16, 1, 2, 2);              /* one head a KV head, odd dims, past ext */

@@ -4358,8 +4358,7 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
         int nmax = p->pos_base + p->S;
         if (p->window > 0 && nmax > p->window) nmax = p->window;
         const int nc = (nmax + 127) / 128;
-        const size_t need = (size_t)p->S * p->H * nc * (p->hd + 2) * sizeof(float);
-        if (p->S <= 8 && nc >= 2 && g_relattn_part && need <= g_relattn_part->bytes && relattn_split_wanted() && !g_rel_tmin && g_rel_lse < 0) {
+        if (p->S <= 8 && nc >= 2 && g_relattn_part && relattn_split_wanted() && !g_rel_tmin && g_rel_lse < 0) {
             struct { VkcRelAttn a; int s0, mode, nc; } x = {*p, 0, 1, nc};
             VkcBind b1[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(g_relattn_part, 1), B(kvs, 0), B(r, 0), B(relp, 0), B(tau, 0)};
             VkcBind b2[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(g_relattn_part, 0), B(r, 0), B(relp, 0), B(tau, 0)};
@@ -4383,9 +4382,10 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
             VkPipeline dp = d4 ? d4 : G <= 4 && p->hd <= 128 && p->hd % 16 == 0 && p->d_rel <= 16 && al && vkc_relattn_dec(-1)
                           ? kdec_pipe(G, kvf, multi ? p->S : 1) : VK_NULL_HANDLE;
             VkPipeline sp = !dp && G <= 4 && vkc_relattn_tile_dec(-1) ? kt_pipe(G, p->hd > 128 ? 2 : 1, 1) : VK_NULL_HANDLE;
+            /* chain_relattn_dec4.comp: a workgroup a block of KDEC4_CH chunks, so the partials (and the join) count blocks */
+            const int ncd = d4 ? (nc + ch4 - 1) / ch4 : nc;
+            if ((size_t)p->S * p->H * ncd * (p->hd + 2) * sizeof(float) > g_relattn_part->bytes) goto whole;   /* no room: whole */
             if (dp) {
-                /* chain_relattn_dec4.comp: a workgroup a block of KDEC4_CH chunks, so the partials (and the join) count blocks */
-                const int ncd = d4 ? (nc + ch4 - 1) / ch4 : nc;
                 struct { VkcRelAttn a; int s0, mode, nc, tmin, tend, cbase, coff; } xd = {*p, 0, multi, ncd, 0, 0x7fffffff, -1, 0};
                 x.nc = ncd;
                 if (!record(dp, b1, 8, &xd, sizeof xd, (uint32_t)p->KVH, (uint32_t)(multi ? 1 : p->S), (uint32_t)ncd)) return 0;
@@ -4402,6 +4402,7 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
             return record(pipe, b2, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)p->S, 1);
         }
     }
+whole:;
     VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(kvs, 0), B(r, 0), B(relp, 0), B(tau, 0)};
     /* a long prompt chunk in slices of rows, a submission each (attn_slice_rows): the
      * shader's s0 is the slice's first row, pos_base stays the step's */
@@ -4413,8 +4414,11 @@ int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBu
     {
         const int kvf = g_relattn_kv4 ? 3 : g_relattn_kv8 ? 2 : g_relattn_kv16 ? 1 : 0;
         const int al = kvf >= 2 ? !p->k_off && !p->v_off : kvf == 1 ? p->k_off % 2 == 0 && p->v_off % 2 == 0 : 1;
-        /* the transposed scores (coop5): 64 rows of each of a KV head's three heads a workgroup; a split step's only kernel */
-        VkPipeline tp5 = (S >= 64 || g_rel_tmin > 0) && p->d_rel <= 16 && al && p->KVH * 3 == p->H && vkc_relattn_coop(-1) &&
+        /* the transposed scores (coop5): 64 rows of each of a KV head's three heads a workgroup; a split step's only kernel,
+         * and a short prompt's past a decode step's rows on a long context (40 rows 500000 positions in took the scalar
+         * kernel 16 s a global layer on an RX 9060 XT) */
+        const int short5 = S > 8 && p->window <= 0 && npos >= 16384;
+        VkPipeline tp5 = (S >= 64 || g_rel_tmin > 0 || short5) && p->d_rel <= 16 && al && p->KVH * 3 == p->H && vkc_relattn_coop(-1) &&
                          (vkc_relattn_t(-1) || g_rel_tmin > 0 || g_rel_lse >= 0) ? kcoop5_pipe(p->hd, kvf, 0) : VK_NULL_HANDLE;
         if (!tp5 && (g_rel_tmin > 0 || g_rel_lse >= 0)) return 0;   /* the split's part: no other kernel bounds its positions */
         if (tp5) {
@@ -4525,6 +4529,13 @@ static int dec_part_ok(const VkcRelAttn *p) {
     return g_relattn_kv4 && g_relattn_part && p->S >= 1 && p->S <= 8 && p->KVH >= 1 && p->H % p->KVH == 0 &&
            p->H / p->KVH <= 4 && p->hd <= 128 && p->hd % 32 == 0 && p->d_rel <= 16 && !p->k_off && !p->v_off &&
            vkc_relattn_dec(-1) && vkc_relattn_dec4(-1);
+}
+size_t vkc_relattn_part_bytes(int rows, int H, int KVH, int hd, int npos, int int4) {
+    const int nc = (npos + 127) / 128, G = KVH > 0 ? H / KVH : 0;
+    const int d4 = int4 && G >= 1 && G <= 4 && hd <= 128 && hd % 32 == 0 && vkc_relattn_dec(-1) && vkc_relattn_dec4(-1) &&
+                   coli_vk_idot() >= 1 && !g_kd;
+    const int ch = d4 ? dec4_ch(nc, KVH) : 1;
+    return (size_t)rows * H * ((nc + ch - 1) / ch) * (hd + 2) * sizeof(float);
 }
 int vkc_relattn_dec_blocks(const VkcRelAttn *p, int npos) {
     if (npos <= 0 || !dec_part_ok(p)) return 0;

@@ -496,6 +496,9 @@ int  vkc_relattn_cold(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *tau,
  * (vkc_relattn_part) at block coff of nc_total, then the join over all of them into o. vkc_relattn_dec_blocks: the blocks
  * a part of npos positions takes (0: no parts here). */
 int  vkc_relattn_dec_blocks(const VkcRelAttn *p, int npos);
+/* the partials a decode step's split takes over npos positions (rows of H heads; int4: chain_relattn_dec4.comp's blocks
+ * where it runs, a sixteenth of chain_relattn_dec.comp's 128-position chunks on a long context) */
+size_t vkc_relattn_part_bytes(int rows, int H, int KVH, int hd, int npos, int int4);
 int  vkc_relattn_dec_part(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *kvs, VkcBuf *r, VkcBuf *relp, VkcBuf *tau, const VkcRelAttn *p,
                           int tmin, int tend, int cbase, int coff, int nc_total);
 int  vkc_relattn_dec_join(VkcBuf *q, VkcBuf *o, VkcBuf *r, VkcBuf *relp, VkcBuf *tau, const VkcRelAttn *p, int nc_total);

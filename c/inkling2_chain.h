@@ -191,14 +191,26 @@ static size_t ink2c_kvrow_plan(int hd) {
  * shrink to what a new conversation needs after a long one, the room back to the tier (vkt_take_back). Planned for
  * the whole context, a served context of 1048576 took 11 GiB of an RX 9060 XT's 16 for the mirrors from the start, and
  * a 15K-token prompt read most of its experts from RAM: 63.1 s, against 10.3 with the context at 32768. */
-/* COLI_INK2_KV_DEVICE: the positions a global layer's mirror grows to at most (262144; 0: the whole context). Past them
- * the mirror is a ring of the newest that many and the rest streams from the host's cold store, a slice of
- * COLI_INK2_KV_COLD_ROWS (32768) positions a submission: at 1048576 positions int4 mirrors whole took 10.7 GiB of an RX
- * 9060 XT's 16, at 262144 2.7. */
+/* COLI_INK2_KV_DEVICE: the positions a global layer's int4 mirror grows to at most (by default as many as half the
+ * device's memory holds, every global layer's K and V; 0: the whole context). Past them the mirror is a ring of the
+ * newest that many and the rest streams from the host's cold store, a slice of COLI_INK2_KV_COLD_ROWS (32768) positions
+ * a submission. Every position is read at every step and an expert at about one in sixteen, so the mirrors come before
+ * the tier's experts: at 262144, 500000 positions in, Inkling-2-Mini decoded at 3.3 tok/s and a 16K-token prompt there
+ * took 123.9 s on an RX 9060 XT; the whole context on the device, 16.3 tok/s and 86.9 s (the stream's uploads gone).
+ * Half the device: at 1048576 the mirrors took 10.7 GiB of its 16, the driver paging past them (a 40-token prompt 900000
+ * positions in, 314 s). */
 #define INK2C_LEND_ROWS 64   /* scratch past this many rows is a prompt's (ink2c_lend) */
-static int ink2c_kv_device(void) {
+static void ink2c_row_words(int kvh, int hd, size_t *cw, size_t *sw);
+static int ink2c_kv_device(const Cfg *c) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("COLI_INK2_KV_DEVICE"); v = e && *e ? atoi(e) : 262144; if (v < 0) v = 0; }
+    if (v >= 0) return v;
+    const char *e = getenv("COLI_INK2_KV_DEVICE");
+    if (e && *e) { v = atoi(e); if (v < 0) v = 0; return v; }
+    size_t row = 0;   /* a position's bytes in every global layer's int4 K and V */
+    for (int i = 0; i < c->n_state; i++)
+        if (!c->local[i]) { size_t cw, sw; ink2c_row_words(3, L_HD(c, i), &cw, &sw); row += (size_t)L_KV(c, i) * (cw + sw) * 4 * 2; }
+    const size_t dev = coli_vk_device_local_bytes_dev(vkc_device_now());
+    v = row && dev ? (int)(dev / 2 / row < (1u << 30) ? dev / 2 / row : (1u << 30)) : 262144;
     return v;
 }
 static int ink2c_cold_rows(void) {
@@ -552,6 +564,18 @@ static void ink2c_row_words(int kvh, int hd, size_t *cw, size_t *sw) {
     *cw = kvh == 3 ? (size_t)hd / 8 : kvh == 2 ? (size_t)hd / 4 : kvh == 1 ? (size_t)hd / 2 : (size_t)hd;
     *sw = kvh == 3 ? (size_t)hd / 32 : kvh == 2 ? 1 : 0;
 }
+/* the split attention's partials for a mirror of dt positions: a decode step's rows (VKC_DMOE_ROWS) at its whole ring,
+ * and with cold the parts past it too (ink2c_dec_parts: every cold slice of the rest of the context). An int4 ring's
+ * blocks are chain_relattn_dec4.comp's (vkc_relattn_part_bytes): 128-position chunks took 651 MiB at 834764 positions. */
+static size_t ink2c_part_bytes(const Ink2Chain *ch, const Cfg *c, int dt, int cold) {
+    int hdmax = 0;
+    for (int i = 0; i < c->n_layers; i++) if (L_HD(c, i) > hdmax) hdmax = L_HD(c, i);
+    size_t b = vkc_relattn_part_bytes(VKC_DMOE_ROWS, ch->hmax, c->n_kv, hdmax, dt + 8, ch->kvh == 3);
+    const int ctx = ink_ctx_max() + 8, cw = ink2c_cold_rows();
+    if (cold && ctx > dt)
+        b += (size_t)((ctx - dt + cw - 1) / cw) * vkc_relattn_part_bytes(VKC_DMOE_ROWS, ch->hmax, c->n_kv, hdmax, cw, 1);
+    return b;
+}
 /* The K/V mirrors for a forward that reaches position need: a sliding layer's ring of its window, a global layer's
  * first ch->dt positions (COLI_INK2_KV_START at first, doubled to reach need, back to need after a long conversation),
  * position t at row t % cap; the host's own rows at t % its ring (kv_ring_rows at m->max_t). With COLI_INK2_KV_START=0
@@ -561,7 +585,7 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
     const int t0 = ink2c_kv_start();
     if (need < 1) need = 1;
     /* int4 mirrors stop at COLI_INK2_KV_DEVICE positions, a ring of the newest from there (the cold store the rest) */
-    const int dmax = ink2c_kv_device() > 0 && ch->kvh_set && ch->kvh == 3 ? (ink2c_kv_device() < 4096 ? 4096 : ink2c_kv_device()) : 0;
+    const int kd = ink2c_kv_device(c), dmax = kd > 0 && ch->kvh_set && ch->kvh == 3 ? (kd < 4096 ? 4096 : kd) : 0;
     if (t0 <= 0 ? ch->max_t == m->max_t && ch->hostK == m->K
                 : (ch->dt >= need || (dmax && ch->dt >= dmax)) && !(ch->dt > t0 && ch->dt > 2 * need)) return 1;
     if (!ch->kvh_set) {   /* int8 mirrors where asked (COLI_VK_KV8, every head dim a multiple of 4), else float16
@@ -583,7 +607,7 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
         while (dt < need) dt = dt > (1 << 29) ? need : 2 * dt;
         const int top = m->max_t > need ? m->max_t : need;
         if (dt > top) dt = top;
-        const int dm = ink2c_kv_device() > 0 && ch->kvh == 3 ? (ink2c_kv_device() < 4096 ? 4096 : ink2c_kv_device()) : 0;
+        const int dm = kd > 0 && ch->kvh == 3 ? (kd < 4096 ? 4096 : kd) : 0;
         if (dm && dt > dm) dt = dm;
     }
     const int grow = t0 > 0 && ch->dt > 0;   /* the mirrors' rows so far stay: copied on the device */
@@ -594,8 +618,6 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
     if (grow && dt > ch->dt) ink2c_recall(ch);   /* the loan back before the mirrors take room */
     if (grow && dt > ch->dt && ch->kvh == 3) {
         const size_t margin = (size_t)256 << 20;
-        int hdmax = 0;
-        for (int i = 0; i < c->n_layers; i++) if (L_HD(c, i) > hdmax) hdmax = L_HD(c, i);
         for (;;) {
             size_t net = 0, one = 0;
             for (int i = 0; i < ch->NS; i++) {
@@ -607,7 +629,8 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
                 net += nb > ob ? nb - ob : 0;
                 if (nb > one) one = nb;
             }
-            net += (size_t)VKC_DMOE_ROWS * ch->hmax * ((size_t)(dt - ch->dt) / 128 + 1) * (hdmax + 2) * sizeof(float);   /* relpart */
+            const size_t pn = ink2c_part_bytes(ch, c, dt, 0), po = vkc_bytes(ch->relpart);
+            net += pn > po ? pn - po : 0;   /* relpart */
             const size_t want = net + one + margin;
             size_t av = vkc_dev_avail();
             if (av < want) { vkt_give_back(want - av); av = vkc_dev_avail(); }
@@ -676,9 +699,7 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
     /* the split attention's partials: a decode step's rows (VKC_DMOE_ROWS) at the whole context;
      * without them every step's attention runs whole, as before */
     vkc_relattn_part(NULL); vkc_free(ch->relpart);
-    int hdmax = 0;
-    for (int i = 0; i < c->n_layers; i++) if (L_HD(c, i) > hdmax) hdmax = L_HD(c, i);
-    ch->relpart = ink2c_dev_buf((size_t)VKC_DMOE_ROWS * ch->hmax * ((dt + 8 + 127) / 128) * (hdmax + 2) * sizeof(float));
+    ch->relpart = ink2c_dev_buf(ink2c_part_bytes(ch, c, dt, 0));
     ch->max_t = m->max_t; ch->hostK = m->K; ch->dt = t0 > 0 ? dt : 0;
     return 1;
 }
@@ -884,6 +905,15 @@ static int ink2c_cold_ready(Ink2Chain *ch, Model *m, int v, int upto) {
         ch->cold_k = ink2c_dev_buf(nb); ch->cold_v = ch->cold_k ? ink2c_dev_buf(nb) : NULL;
         if (!ch->cold_v) return 0;
         ch->cold_cap = (size_t)ink_ctx_max() + 8;
+        /* the partials of a decode step's cold parts beside the ring's (ink2c_dec_parts); the old buffer, which this
+         * frame's steps may hold, released when the frame comes back (vkc_reserve) */
+        const size_t pb = ink2c_part_bytes(ch, c, ch->dt, 1), have = vkc_bytes(ch->relpart), mg = (size_t)64 << 20;
+        if (pb > have) {
+            const size_t av = vkc_dev_avail();
+            if (av < pb + mg) vkt_give_back(pb + mg - av);
+            if (vkc_reserve(&ch->relpart, pb, VKC_DEV)) vkc_relattn_part(ch->relpart);
+            else { ch->relpart = ink2c_dev_buf(ink2c_part_bytes(ch, c, ch->dt, 0)); vkc_relattn_part(ch->relpart); }
+        }
     }
     if (!vkc_reserve(&ch->lse, (size_t)ch->rows * ch->hmax * 4, VKC_SCRATCH)) return 0;
     if (!ch->ck[v]) {
