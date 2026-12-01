@@ -3714,6 +3714,7 @@ static void bd_fix(int t, uint8_t *b) {
     case GQ_Q2_K: F16AT(80); F16AT(82); break;
     case GQ_Q3_K: F16AT(108); break;
     case GQ_Q6_K: F16AT(208); break;
+    case GQ_Q5_1: F16AT(0); F16AT(2); break;   /* d, then the min m */
     /* F16, BF16: a value of either sign, magnitudes 2^-9 .. 2^-1 (b is one value here) */
     case GQ_F16: b[1] = (uint8_t)((rnd() & 0x80) | (0x18 + rnd() % 20)); break;
     case GQ_BF16: { int e = 118 + (int)(rnd() % 8); b[1] = (uint8_t)((rnd() & 0x80) | (e >> 1)); b[0] = (uint8_t)(((e & 1) << 7) | (b[0] & 0x7f)); break; }
@@ -4116,7 +4117,8 @@ static void test_matmul_bd_i8(int t, int S, int I, int O) {
 }
 static void test_bd(void) {
     const int types[] = {GQ_Q8_0, GQ_Q4_K, GQ_Q5_K, GQ_Q6_K, GQ_IQ2_XXS, GQ_IQ4_NL, GQ_IQ3_S, GQ_IQ2_S, GQ_IQ4_XS,
-                         GQ_Q2_0, GQ_IQ2_XS, GQ_Q2_K, GQ_Q3_K, GQ_IQ3_XXS, GQ_IQ1_S, GQ_IQ1_M, GQ_Q4_0, GQ_F16, GQ_BF16};
+                         GQ_Q2_0, GQ_IQ2_XS, GQ_Q2_K, GQ_Q3_K, GQ_IQ3_XXS, GQ_IQ1_S, GQ_IQ1_M, GQ_Q4_0, GQ_F16, GQ_BF16,
+                         GQ_Q5_0, GQ_Q5_1};   /* (Q5_0/Q5_1: bdstep.glsl, no integer form) */
     /* the step decoders' (bdstep.glsl), their integer form too; then a type of qmatmul_bd.comp's own,
      * and the 16-bit floats (bdstep.glsl's and blockdec.glsl's, no integer form) */
     const int nstep = 16;
@@ -5467,6 +5469,8 @@ int main(int argc, char **argv) {
         test_moe_rows(GQ_IQ2_XXS, GQ_IQ3_S, 200, 4, 12, 512, 256);
         test_moe_rows(GQ_Q8_0, GQ_Q8_0, 300, 8, 16, 576, 320);
         test_moe_rows(GQ_IQ4_XS, GQ_IQ2_S, 144, 4, 12, 512, 256);
+        test_moe_rows(GQ_IQ4_XS, GQ_Q5_1, 144, 4, 12, 512, 256);   /* mradermacher's Inkling-2-Mini IQ4_XS, layers 0-5 */
+        test_moe_rows(GQ_Q5_0, GQ_Q5_0, 40, 4, 12, 512, 256);
         /* NVFP4 (Inkling-2's experts): the item, the wider one (its own decode), an output block past D */
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 40, 4, 12, 512, 256);
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 200, 4, 12, 512, 256);

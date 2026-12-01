@@ -1,9 +1,10 @@
 // bdstep.glsl: 32 weights of a GGUF block row (100 + ggml type t, the file's layout) dotted
 // with x, one decoder per type, for the GEMVs that take a row over several lanes
 // (chain_gemv_bd.comp, a pipeline per type; chain_moe.comp, a GGUF's routed experts). The
-// types: 8 Q8_0, 10 Q2_K, 11 Q3_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16 IQ2_XXS, 17 IQ2_XS,
+// types: 6 Q5_0, 7 Q5_1, 8 Q8_0, 10 Q2_K, 11 Q3_K, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16 IQ2_XXS, 17 IQ2_XS,
 // 18 IQ3_XXS, 19 IQ1_S, 20 IQ4_NL, 21 IQ3_S, 22 IQ2_S, 23 IQ4_XS, 29 IQ1_M, 40 NVFP4, 42 Q2_0, and the
-// 16-bit floats 1 F16 and 30 BF16 (a step is 64 bytes of the row, read 16 at a time) (bs_has).
+// 16-bit floats 1 F16 and 30 BF16 (a step is 64 bytes of the row, read 16 at a time) (bs_has: chain_moe.comp's
+// steps, which leaves Q5_0 and Q5_1 to blockdec.glsl: a decode step's Q5_1 experts ran 3x slower here).
 // IQ1_S and IQ1_M read their grid (2048 rows of 8, 16 KiB) from the table, not shared memory. Q4_K and Q5_K read 16-byte steps (their blocks, 144 and 176
 // bytes, keep a row's 16-byte alignment); the others words, two for one where a block of 34,
 // 210, 18, 110, 82 or 66 bytes leaves a field at an even byte (bs_ldu). A step q is weights
@@ -159,6 +160,22 @@ void bs_step(int t, uint rb, uint q) {
             BS_ACC(bs_kv4(w1, 0) * d, q * 8u + uint(4 * h) + 1u);
             BS_ACC(bs_kv4(w0, 4) * d, q * 8u + uint(4 * h) + 2u);
             BS_ACC(bs_kv4(w1, 4) * d, q * 8u + uint(4 * h) + 3u);
+        }
+        return;
+    }
+    if (t == 6 || t == 7) {   // Q5_0 (22 bytes: d, qh, qs) / Q5_1 (24: d, m, qh, qs): the step is the block, qs's low
+                              // nibbles weights 0..15, high 16..31, their fifth bits qh's bit j (weight j); Q5_0
+                              // d * (q - 16), Q5_1 d * q + m
+        uint base = rb + q * (t == 6 ? 22u : 24u), o = t == 6 ? 2u : 4u;
+        float d = bs_f16at(base), mn = t == 7 ? bs_f16at(base + 2u) : -16.0 * d;
+        uint qh = bs_ldu(base + o);
+        [[unroll]] for (int k = 0; k < 4; k++) {
+            uint wd = bs_ldu(base + o + 4u + 4u * uint(k));
+            uint hl = qh >> (4u * uint(k)), hh = qh >> (16u + 4u * uint(k));   // the fifth bits of bytes 4k..4k+3
+            uint bl = ((hl & 1u) | ((hl & 2u) << 7) | ((hl & 4u) << 14) | ((hl & 8u) << 21)) << 4;
+            uint bh = ((hh & 1u) | ((hh & 2u) << 7) | ((hh & 4u) << 14) | ((hh & 8u) << 21)) << 4;
+            BS_ACC(bs_u8x4((wd & 0x0F0F0F0Fu) | bl) * d + mn, q * 8u + uint(k));
+            BS_ACC(bs_u8x4(((wd >> 4) & 0x0F0F0F0Fu) | bh) * d + mn, q * 8u + 4u + uint(k));
         }
         return;
     }
