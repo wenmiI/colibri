@@ -188,12 +188,19 @@ void main() {
         } \
     }
 
-    if (T == 40) {
+    if (T == 40 || T == 23 || T == 20) {
         // NVFP4: a block of 64 (36 bytes, 9 words: four E4M3 scales, then 8 bytes a group of 16: byte j's low
         // nibble weight j, its high one 8 + j) is two half steps; in half step st this thread decodes group
         // 2 (st & 1) + h of block st / 2 for its row, and moves one uvec4 of the inputs (row e / 4 of the
-        // item, 8 halves at (e % 4) * 8)
-        uint h = tid & 1u, wb = o * rowWords, ns = K / 32u, hw0, hw1, hw2;
+        // item, 8 halves at (e % 4) * 8).
+        // IQ4_XS and IQ4_NL (2026-12-02) the same way: a half step is a sub-block of 32 (IQ4_XS: 8 of them in a
+        // block of 34 words, d and the high scale bits in word 0, the low scale nibbles in word 1; IQ4_NL: a block
+        // of 18 bytes, two in 9 words, the even one's code words 2 bytes off), its 16 code bytes weights j (low
+        // nibble) and 16 + j (high); thread h takes the low nibbles (h 0) or the high ones (h 1), each weight
+        // kvalues_iq4nl[n] * d as bdstep.glsl's (the same f16s). They went through the step of 64 on one buffer
+        // before: a 16K-token prompt of mradermacher's Inkling-2-Mini IQ4_XS spent 8.75 s in its experts against
+        // 6.46 for the UD-Q4_K_XL's NVFP4, whose experts it reads from VRAM where the latter reads some over PCIe.
+        uint h = tid & 1u, wb = o * rowWords, ns = K / 32u, hw0, hw1, hw2, hq[4], hsb;
 #define XN (TM / 64u)   // the inputs' uvec4s a thread a half step
         uvec4 hx[XN]; bool hok[XN]; uint hxi[XN], hxs[XN];
         [[unroll]] for (uint j = 0u; j < XN; j++) {
@@ -206,14 +213,28 @@ void main() {
             hxi[j] = (xr * K + k) / 8u; hxs[j] = ((rr >> 4u) * 2u + (k >> 4u)) * 32u + (rr & 15u) * 2u + ((k & 15u) >> 3u);
         }
         uint hws = ((r >> 4u) * 2u + h) * 32u + (r & 15u) * 2u;
-#define H_LOAD(st_) { uint b_ = wb + ((st_) >> 1u) * 9u, g_ = 2u * ((st_) & 1u) + h; hw0 = (g_bw.v[b_] >> (8u * g_)) & 255u; \
-        hw1 = g_bw.v[b_ + 1u + 2u * g_]; hw2 = g_bw.v[b_ + 2u + 2u * g_]; \
+#define H_LOAD(st_) { \
+        if (T == 40) { uint b_ = wb + ((st_) >> 1u) * 9u, g_ = 2u * ((st_) & 1u) + h; hw0 = (g_bw.v[b_] >> (8u * g_)) & 255u; \
+                       hw1 = g_bw.v[b_ + 1u + 2u * g_]; hw2 = g_bw.v[b_ + 2u + 2u * g_]; } \
+        else if (T == 23) { uint b_ = wb + ((st_) >> 3u) * 34u; hsb = (st_) & 7u; hw0 = g_bw.v[b_]; hw1 = g_bw.v[b_ + 1u]; \
+                       [[unroll]] for (uint k_ = 0u; k_ < 4u; k_++) hq[k_] = g_bw.v[b_ + 2u + 4u * hsb + k_]; } \
+        else { uint b_ = wb + ((st_) >> 1u) * 9u + ((st_) & 1u) * 4u; uint w_[5]; hsb = (st_) & 1u; \
+                       [[unroll]] for (uint k_ = 0u; k_ < 5u; k_++) w_[k_] = g_bw.v[b_ + k_]; \
+                       hw0 = w_[0]; [[unroll]] for (uint k_ = 0u; k_ < 4u; k_++) hq[k_] = hsb != 0u ? w_[k_ + 1u] : (w_[k_] >> 16) | (w_[k_ + 1u] << 16); } \
         [[unroll]] for (uint j_ = 0u; j_ < XN; j_++) hx[j_] = hok[j_] ? x16[hxi[j_] + (st_) * 4u] : uvec4(0u); }
-#define H_STORE(nb) { f16vec2 d_ = f16vec2(float16_t(2.0 * bs_ue4m3_half(hw0))); uint at_ = (nb) * 512u + hws; \
-        nw[at_] = uvec4(nv4(hw1 & 0x0F0F0F0Fu, d_), nv4(hw2 & 0x0F0F0F0Fu, d_)); \
-        nw[at_ + 1u] = uvec4(nv4((hw1 >> 4) & 0x0F0F0F0Fu, d_), nv4((hw2 >> 4) & 0x0F0F0F0Fu, d_)); \
+#define H_STORE(nb) { uint at_ = (nb) * 512u + hws; \
+        if (T == 40) { f16vec2 d_ = f16vec2(float16_t(2.0 * bs_ue4m3_half(hw0))); \
+            nw[at_] = uvec4(nv4(hw1 & 0x0F0F0F0Fu, d_), nv4(hw2 & 0x0F0F0F0Fu, d_)); \
+            nw[at_ + 1u] = uvec4(nv4((hw1 >> 4) & 0x0F0F0F0Fu, d_), nv4((hw2 >> 4) & 0x0F0F0F0Fu, d_)); } \
+        else { float d_ = T == 23 ? unpackHalf2x16(hw0).x * float(int(((hw1 >> (4u * hsb)) & 15u) | (((hw0 >> (16u + 2u * hsb)) & 3u) << 4)) - 32) \
+                                  : unpackHalf2x16(hsb != 0u ? hw0 >> 16 : hw0).x; \
+            const int sh_ = int(4u * h); \
+            vec4 v0_ = bs_kv4(hq[0], sh_) * d_, v1_ = bs_kv4(hq[1], sh_) * d_, v2_ = bs_kv4(hq[2], sh_) * d_, v3_ = bs_kv4(hq[3], sh_) * d_; \
+            nw[at_] = uvec4(pk(v0_.x, v0_.y), pk(v0_.z, v0_.w), pk(v1_.x, v1_.y), pk(v1_.z, v1_.w)); \
+            nw[at_ + 1u] = uvec4(pk(v2_.x, v2_.y), pk(v2_.z, v2_.w), pk(v3_.x, v3_.y), pk(v3_.z, v3_.w)); } \
         [[unroll]] for (uint j_ = 0u; j_ < XN; j_++) nx[(nb) * TM * 4u + hxs[j_]] = hx[j_]; }
         H_LOAD(0u)
+        if (T != 40) barrier();   // the kvalues table (bs_tables_fill) in before the first decode
         H_STORE(0u)
         if (ns > 1u) H_LOAD(1u)
         barrier();

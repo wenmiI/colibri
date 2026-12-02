@@ -5484,6 +5484,9 @@ int main(int argc, char **argv) {
         test_moe_rows(GQ_Q8_0, GQ_Q8_0, 300, 8, 16, 576, 320);
         test_moe_rows(GQ_IQ4_XS, GQ_IQ2_S, 144, 4, 12, 512, 256);
         test_moe_rows(GQ_IQ4_XS, GQ_Q5_1, 144, 4, 12, 512, 256);   /* mradermacher's Inkling-2-Mini IQ4_XS, layers 0-5 */
+        /* its layers 6-23 (IQ4_XS gate/up, IQ4_NL down) on the wider item's IQ4 half steps, and a prompt chunk at its shape */
+        test_moe_rows(GQ_IQ4_XS, GQ_IQ4_NL, 144, 4, 12, 512, 256);
+        test_moe_rows(GQ_IQ4_XS, GQ_IQ4_NL, 256, 8, 16, 2304, 1152);
         test_moe_rows(GQ_Q5_0, GQ_Q5_0, 40, 4, 12, 512, 256);
         /* NVFP4 (Inkling-2's experts): the item, the wider one (its own decode), an output block past D */
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 40, 4, 12, 512, 256);
