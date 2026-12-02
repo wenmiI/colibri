@@ -4403,6 +4403,26 @@ static int pi_desc(const void *a, const void *b) {
     float d = ((const PI*)b)->p - ((const PI*)a)->p;
     return d > 0 ? 1 : d < 0 ? -1 : 0;
 }
+/* c[0..k) the k largest of c[0..n) by p, in no order (Hoare quickselect, the middle element the pivot) */
+static void pi_top(PI *c, int n, int k) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const float piv = c[lo + (hi - lo) / 2].p;
+        int i = lo, j = hi;
+        while (i <= j) {
+            while (c[i].p > piv) i++;
+            while (c[j].p < piv) j--;
+            if (i <= j) { PI t = c[i]; c[i] = c[j]; c[j] = t; i++; j--; }
+        }
+        if (k - 1 <= j) hi = j; else if (k - 1 >= i) lo = i; else break;
+    }
+}
+/* The nucleus from the SAMPLE_TOPK likeliest tokens (pi_top, then a sort of those), the whole vocabulary sorted only for
+ * a nucleus wider than that; without top-p no sort at all (the draw does not depend on the order). A qsort of
+ * Inkling-2's 200058 logits a token cost ~20 ms: served at the gateway's default 0.7 / 0.9, a code reply decoded at
+ * 17.4 tok/s against 31.6 greedy (RX 9060 XT). The same pick as that sort for every draw of a test (0.3-1.5, top-p
+ * 0.5-0.99), 2.2 ms a token. */
+#define SAMPLE_TOPK 1024
 static int sample_logits(const float *logit, int n, float temp, float top_p) {
     coli_logit_dump(logit, n);
     int best = 0;
@@ -4414,10 +4434,19 @@ static int sample_logits(const float *logit, int n, float temp, float top_p) {
         c[i].p = expf((logit[i] - logit[best]) / temp);
         c[i].i = i; sum += c[i].p;
     }
-    qsort(c, n, sizeof(PI), pi_desc);
-    double cut = (top_p > 0.f && top_p < 1.f) ? top_p * sum : sum;
-    double acc = 0; int k = 0;
-    while (k < n && acc < cut) acc += c[k++].p;
+    const int nucleus = top_p > 0.f && top_p < 1.f;
+    double cut = nucleus ? top_p * sum : sum;
+    double acc = 0; int k = 0, whole = 1;
+    if (nucleus && n > SAMPLE_TOPK) {
+        pi_top(c, n, SAMPLE_TOPK);
+        qsort(c, SAMPLE_TOPK, sizeof(PI), pi_desc);
+        while (k < SAMPLE_TOPK && acc < cut) acc += c[k++].p;
+        if (acc < cut) { k = 0; acc = 0; } else whole = 0;   /* wider than the K: the whole sort */
+    }
+    if (whole) {
+        if (nucleus) qsort(c, n, sizeof(PI), pi_desc);
+        while (k < n && acc < cut) acc += c[k++].p;
+    }
     double r = rng_next() * acc, run = 0;
     int pick = c[0].i;
     for (int i = 0; i < k; i++) { run += c[i].p; if (run >= r) { pick = c[i].i; break; } }
