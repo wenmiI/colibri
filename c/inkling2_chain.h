@@ -227,16 +227,20 @@ static int ink2c_kv_start(void) {
     if (v < 0) { const char *e = getenv("COLI_INK2_KV_START"); v = e && *e ? atoi(e) : 32768; if (v < 0) v = 0; }
     return v;
 }
-/* COLI_INK2_CHUNK_ROWS: a prompt chunk's rows (1536), the room the device lacks for them taken from the expert tier
+/* COLI_INK2_CHUNK_ROWS: a prompt chunk's rows (1024), the room the device lacks for them taken from the expert tier
  * (ink2c_scratch), and planned beside the tier from the start (ink2c_plan_bytes); COLI_VK_CHAIN_ROWS still sets them as for every chain, from the free memory. From the free memory
  * the chunks came out of what the tier left at the first forward: 768 to 8192 rows by the served context (RX 9060 XT,
  * Inkling-2-Mini, a 15310-token prompt at --ctx 1048576: 768 rows 11.9 s, 1024 11.1, 1280 10.8, 1536 10.9, 1792 11.3,
- * 2048 12.9 with the device past its memory, which then pages). */
+ * 2048 12.9 with the device past its memory, which then pages). 1536 was the default until the prompts after the
+ * first at ~64K: their chunks' 762 MiB (508 KiB a row) came out of the tier with the mirrors grown, and a model whose
+ * experts all fit (the uncensored IQ4_XS, 3072 of 3072) lost ~300 of them to the CPU and the disk (decode 44 -> 22 tok/s,
+ * the next prompts' first token 54 -> 100-120 s); at 1024 every expert stays (44 tok/s each, first tokens 57 / 41 / 40
+ * s), and Inkling-2-Mini Q4_K_XL decoded 35.7 / 23.6 / 28.9 -> 36.2 / 24.2 / 32.0 tok/s, first tokens 7-17% later. */
 static int ink2c_chunk_plan(void) {
     static int v = -1;
     if (v < 0) {
         const char *r = getenv("COLI_INK2_CHUNK_ROWS");
-        v = r && *r ? atoi(r) : 1536;
+        v = r && *r ? atoi(r) : 1024;
         if (v < 1) v = 1;
         if (v > 65535) v = 65535;
     }
