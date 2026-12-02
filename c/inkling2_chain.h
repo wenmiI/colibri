@@ -62,6 +62,10 @@
 #include "kv8.h"   /* kv8_pack_rows: the int8 mirrors (COLI_VK_KV8) */
 #include "vk_dmoe.h"   /* the routed experts in the frame */
 
+/* where ch->ts holds the sink logits (after its two rows of tau): 2 R floats rounded up to a 16-byte step, so the sink
+ * matmul writes at an offset the device binds. At 2 R (8 bytes past a 16-byte step for an odd R, and a decode step's R)
+ * every layer's sink matmul went through temporaries and two copies: 96 copies a token, ~0.5 ms */
+#define INK2C_SINK_OFF(R) ((2 * (R) + 3) & ~3)
 #define INK2C_HOST 0   /* the host's convolution states are newer than the device's */
 #define INK2C_BOTH 1
 
@@ -518,7 +522,7 @@ static int ink2c_bufs(Ink2Chain *ch, Model *m, int rows) {
            vkc_reserve(&ch->kvs, (ch->vs_off + r * ch->kvo_max) * 4, VKC_SCRATCH) && vkc_reserve(&ch->r, r * ch->ro_max * 4, VKC_SCRATCH) &&
            vkc_reserve(&ch->gt, r * ch->qo_max * 4, VKC_SCRATCH) && vkc_reserve(&ch->ctx, r * ch->qo_max * 4, VKC_SCRATCH) &&
            vkc_reserve(&ch->a, r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->mo, r * D * 4, VKC_SCRATCH) &&
-           vkc_reserve(&ch->dyn, r * dyn * 4, VKC_SCRATCH) && vkc_reserve(&ch->ts, (2 * r + r * ch->hmax) * 4, VKC_SCRATCH) &&
+           vkc_reserve(&ch->dyn, r * dyn * 4, VKC_SCRATCH) && vkc_reserve(&ch->ts, (INK2C_SINK_OFF(r) + r * ch->hmax) * 4, VKC_SCRATCH) &&
            vkc_reserve(&ch->lg, r * E * 4, VKC_SCRATCH) && vkc_reserve(&ch->fin, D * 4, VKC_DEV) &&
            vkc_reserve(&ch->h2d, r * D * 4, VKC_DOWN) && vkc_reserve(&ch->lgd, r * E * 4, VKC_DOWN) &&
            vkc_reserve(&ch->kvd, 2 * r * ch->kvo_max * 4, VKC_DOWN) && vkc_reserve(&ch->csd, (ch->csd_n ? ch->csd_n : 1) * 4, VKC_DOWN) &&
@@ -1004,7 +1008,7 @@ static int ink2c_attention(Ink2Chain *ch, Model *m, int i, int v, int sep, int n
     VkcBuf *xk = sep ? ch->nk : ch->nq, *xv = sep ? ch->nv : ch->nq;
     int ok = vkc_matmul(ch->t_q[i], ch->nq, 0, ch->q, 0, n) && vkc_matmul(ch->t_k[i], xk, 0, ch->kvs, 0, n) &&
              vkc_matmul(ch->t_v[i], xv, 0, ch->kvs, vs, n) && vkc_matmul(ch->t_r[i], ch->nq, 0, ch->r, 0, n) &&
-             vkc_matmul(ch->t_ag[i], ch->nq, 0, ch->gt, 0, n) && vkc_matmul(ch->t_sink[i], ch->nq, 0, ch->ts, (size_t)2 * R, n);
+             vkc_matmul(ch->t_ag[i], ch->nq, 0, ch->gt, 0, n) && vkc_matmul(ch->t_sink[i], ch->nq, 0, ch->ts, (size_t)INK2C_SINK_OFF(R), n);
     if (local) ok = ok && ink2c_sconv(ch, ch->kvs, 0, n, kvo, 0, i, v, c) && ink2c_sconv(ch, ch->kvs, vs, n, kvo, 1, i, v, c);
     else ok = ok && ink2c_dconv(ch, m, i, v, 0, ch->nk, n) && ink2c_dconv(ch, m, i, v, 1, ch->nv, n);
     VkcInk2Clip qc = {n * H, hd, H, 0, H * hd, 1, (int)ch->o_qc[i], c->qk_clip};
@@ -1015,7 +1019,7 @@ static int ink2c_attention(Ink2Chain *ch, Model *m, int i, int v, int sep, int n
          vkc_ink2_clip(ch->kvs, NULL, &kc) && vkc_norm(ch->kvs, ch->prm, ch->kvs, &vn);
     VkcRelAttn a = {n, H, KV, hd, pb, cap, local ? c->window : 0, L_EXT(c, i), dr,
                     0, H * hd, 0, H * hd, 0, 0, 0, (int)vs, kvo, 0, H * dr, (int)ch->o_relp[i], local ? R : 0,
-                    (float)(1.0 / sqrt((double)hd)), 1, 2 * R};
+                    (float)(1.0 / sqrt((double)hd)), 1, INK2C_SINK_OFF(R)};
     VkcEw gate = {VKC_EW_SIGMUL, n * H * hd, H * hd, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
     /* a global layer past its mirror: the ring holds the newest cap positions before pb, the cold store the rest; the
      * ring's part leaves its log-sum-exps for the cold part's merge */
@@ -1047,7 +1051,7 @@ static int ink2c_attention(Ink2Chain *ch, Model *m, int i, int v, int sep, int n
           : ch->kvh == 2 ? vkc_copy_regions_q8(ch->kc[v], ch->kvs, rk, nr, sb8) && vkc_copy_regions_q8(ch->vc[v], ch->kvs, rv, nr, sb8)
           : ch->kvh ? vkc_copy_regions_h(ch->kc[v], ch->kvs, rk, nr) && vkc_copy_regions_h(ch->vc[v], ch->kvs, rv, nr)
                     : vkc_copy_regions(ch->kc[v], ch->kvs, rk, nr) && vkc_copy_regions(ch->vc[v], ch->kvs, rv, nr)) &&
-         vkc_copy(kvdst, ko, ch->kvs, 0, (size_t)n * kvo) && vkc_copy(kvdst, ko + vstride, ch->kvs, vs, (size_t)n * kvo);
+         vkc_copy_regions(kvdst, ch->kvs, (VkcRegion[2]){{ko, 0, (size_t)n * kvo}, {ko + vstride, vs, (size_t)n * kvo}}, 2);
     free(rk);
     return ok && vkc_matmul(ch->t_o[i], ch->ctx, 0, ch->a, 0, n);
 }
@@ -1125,12 +1129,15 @@ static void ink2c_kv_wait(int v) {
     while (v < 0 ? g_ink2kv.ndone != g_ink2kv.tail : g_ink2kv.pending[v] > 0) pthread_cond_wait(&g_ink2kv.done, &g_ink2kv.mx);
     pthread_mutex_unlock(&g_ink2kv.mx);
 }
-/* the MoE output of layer i, state layer v (the host's routed sum) joining the stream: x = res + sconv(mo) */
+/* the MoE output of layer i, state layer v (the host's routed sum) joining the stream: x = res + sconv(mo). The
+ * in-frame experts' output (dm.y, read by nothing after) is convolved where it is; the host's sum (ch->routed, host
+ * memory the device reads over PCIe) is copied to the device first */
 static int ink2c_join(Ink2Chain *ch, Model *m, int i, int v, int n, VkcBuf *routed) {
     Cfg *c = &m->c; int D = c->hidden;
     VkcEw add = {VKC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
-    return vkc_copy(ch->mo, 0, routed, 0, (size_t)n * D) && ink2c_sconv(ch, ch->mo, 0, n, D, 3, i, v, c) &&
-           vkc_ew(ch->x, ch->res, ch->mo, NULL, NULL, &add);
+    VkcBuf *mo = routed == ch->routed ? ch->mo : routed;
+    return (mo == routed || vkc_copy(ch->mo, 0, routed, 0, (size_t)n * D)) && ink2c_sconv(ch, mo, 0, n, D, 3, i, v, c) &&
+           vkc_ew(ch->x, ch->res, mo, NULL, NULL, &add);
 }
 /* the residual mix of the nb block states (of blk: ch->blk, or a loop pass's pblk) and `part` into y
  * with query q (at qo in prm) */
