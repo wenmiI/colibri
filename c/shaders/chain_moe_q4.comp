@@ -1,0 +1,168 @@
+#version 450
+// chain_moe_nv.comp's layout for a GGUF's 4- and 5-bit experts: gate and up (mode 0) and down (mode 1) of a decode
+// step's rows, one pass's matrices of one format (FMT, 100 + the ggml type; vk_chain.c, vkc_moe; COLI_VK_MOE_Q4):
+//   123 IQ4_XS  a block of 256 in 34 words: d and the high scale bits (word 0), the low scale nibbles (word 1), then
+//               8 sub-blocks of 32 in 4 words each, byte j its weights j (low nibble) and 16 + j (high)
+//   120 IQ4_NL  a block of 32 in 18 bytes (d, then 16 bytes as IQ4_XS's sub-block): two blocks in 9 words
+//   107 Q5_1    a block of 32 in 6 words: d and the min m (word 0), the fifth bits (word 1), 4 words of nibbles as above
+// chain_moe.comp's block path read a row a step of 32 weights a lane in 4-byte loads spread over the row (IQ4_XS /
+// IQ4_NL ~210 GB/s of an RX 9060 XT's 320 at one row, a layer of the uncensored Inkling-2-Mini 163-168 us; its Q5_1
+// layers, which have no integer form, 148 GB/s, 255-270 us). Here, as there, a subgroup (64 lanes, a workgroup)
+// streams a row's words, lane l the words l, l + 64, ...: each load is 256 bytes in a row, and a lane's words sit at
+// the same places in every row, so their inputs are in its registers once for all its rows and its blocks' scale
+// words come from the same cache lines. A code byte's two IQ4 weights come from a table in shared memory, the
+// byte's pair; Q5_1's 5-bit weights are integers, d * q + m. RR rows at once; rpw rows a workgroup (the host's).
+// Pair j = s*K + k as chain_moe's; hid's layout and the table's entries are chain_moe's (mode 2, the sum, stays there).
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const int NW = 6;     // a lane's words at most: ceil(row words / 64)
+layout(constant_id = 1) const int RR = 2;     // rows at once
+layout(constant_id = 2) const int FMT = 123;  // this pass's matrices' format
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer WRef { uint v[]; };
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer ID { int ids[]; };
+layout(std430, binding = 2) readonly buffer RW { float rw[]; };
+layout(std430, binding = 3) readonly buffer T { uint tab[]; };
+layout(std430, binding = 4) buffer H { float hid[]; };
+
+layout(push_constant) uniform P {   // chain_moe.comp's
+    int mode, S, K, D, I, act;
+    float limit, a, b;
+    int t_off, x_off, x_row, i_off, i_row, w_off, w_row, y_off, y_row, rpw;
+    int spl;
+} p;
+
+const bool IQ4 = FMT == 123 || FMT == 120;
+shared vec2 lut[256];   // IQ4: a code byte's weights (its low nibble's, its high's), kvalues_iq4nl
+
+#define ENT 32u
+uvec2 addr(uint at) { return uvec2(tab[at], tab[at + 1u]); }
+float situ_tanh(float v) { return abs(v) < 0.000244140625 ? v : tanh(v); }
+float esc(uint eb, uint w) { uint v = tab[eb + w]; return v == 0u ? 1.0 : uintBitsToFloat(v); }
+float act(float g, float u, float s13) {
+    g *= s13; u *= s13;
+    if (p.act == 1) return p.a * situ_tanh(g / p.a) * (1.0 / (1.0 + exp(-g))) * (p.b * situ_tanh(u / p.b));
+    if (p.limit > 0.0) { g = min(g, p.limit); u = clamp(u, -p.limit, p.limit); }
+    return (g / (1.0 + exp(-g))) * u;
+}
+float kv(uint n) {   // kvalues_iq4nl
+    const uint q[4] = uint[4](0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u);   // -127 -104 -83 -65 | ... (bytes, low first)
+    return float(int(bitfieldExtract(q[n >> 2], int((n & 3u) * 8u), 8) << 24) >> 24);
+}
+float h16(uint w, uint sh) { return unpackHalf2x16(w >> sh).x; }
+
+// a lane's word i: whether it holds code bytes, its block's scale words (sw0, sw1), where its inputs start (xb: byte
+// k's low-nibble weight is xb + k, its high's xb + 16 + k), which bytes are code (cm, a bit a byte), and the
+// format's per-word number (IQ4_XS: the sub-block; IQ4_NL: the shift of d in sw0; Q5_1: the first byte's index j)
+struct Wd { bool code; uint sw0, sw1, cm, aux; int xb; };
+Wd word_of(uint w, uint rws) {
+    Wd d; d.code = false; d.sw0 = 0u; d.sw1 = 0u; d.cm = 0u; d.aux = 0u; d.xb = 0;
+    if (w >= rws) return d;
+    if (FMT == 123) {
+        const uint b = w / 34u, pos = w - 34u * b;
+        if (pos < 2u) return d;
+        const uint q = pos - 2u, ib = q >> 2;
+        d.code = true; d.sw0 = 34u * b; d.sw1 = d.sw0 + 1u; d.cm = 15u; d.aux = ib;
+        d.xb = int(256u * b + 32u * ib + 4u * (q & 3u));
+    } else if (FMT == 120) {
+        const uint bp = w / 9u, pos = w - 9u * bp;   // two blocks a period: d0 q0[16] d1 q1[16]
+        const uint blk = pos < 5u ? 0u : 1u;
+        d.code = true;                                 // every word holds code bytes (pos 0 and 4 two of them)
+        d.sw0 = blk == 0u ? 9u * bp : 9u * bp + 4u; d.aux = blk == 0u ? 0u : 16u;
+        int jbase;                                     // the code index of the word's byte 0
+        if (pos == 0u) { d.cm = 12u; jbase = -2; }
+        else if (pos < 4u) { d.cm = 15u; jbase = int(4u * pos) - 2; }
+        else if (pos == 4u) { d.cm = 3u; jbase = 14; }
+        else { d.cm = 15u; jbase = int(4u * pos) - 20; }
+        d.xb = int(32u * (2u * bp + blk)) + jbase;
+    } else {   // 107 Q5_1
+        const uint b = w / 6u, pos = w - 6u * b;
+        if (pos < 2u) return d;
+        d.code = true; d.sw0 = 6u * b; d.sw1 = d.sw0 + 1u; d.cm = 15u; d.aux = 4u * (pos - 2u);
+        d.xb = int(32u * b + d.aux);
+    }
+    return d;
+}
+
+void main() {
+    const uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x, lane = gl_SubgroupInvocationID, sgs = gl_SubgroupSize;
+    if (IQ4) {
+        for (uint i = lane; i < 256u; i += sgs) lut[i] = vec2(kv(i & 15u), kv(i >> 4));
+        barrier();
+    }
+    const bool gu = p.mode == 0;
+    const int O = gu ? p.I : p.D, n = gu ? p.D : p.I;
+    const int nt = (O + p.rpw - 1) / p.rpw, j = int(wg) / nt, t = int(wg) - j * nt;
+    if (j >= p.S * p.K) return;                        // uniform: the workgroup's pair
+    const int s = j / p.K, k = j - s * p.K, e = ids[p.i_off + s * p.i_row + k];
+    const uint eb = uint(p.t_off + max(e, 0)) * ENT;
+    if (e < 0 || tab[eb + 18u] == 0u) return;
+    const uint rws = gu ? tab[eb + 13u] : tab[eb + 16u];   // words a row
+    const int ib = gu ? p.x_off + s * p.x_row : j * p.I;     // the input row: x[s], or the pair's hidden row
+    vec4 xl[NW], xh[NW]; uint s0[NW], s1[NW], cm[NW], ax[NW]; bool cw[NW];
+    [[unroll]] for (int i = 0; i < NW; i++) {
+        const Wd d = word_of(lane + uint(i) * sgs, rws);
+        cw[i] = d.code; s0[i] = d.sw0; s1[i] = d.sw1; cm[i] = d.cm; ax[i] = d.aux;
+        [[unroll]] for (int q = 0; q < 4; q++) {
+            const bool on = d.code && ((d.cm >> q) & 1u) != 0u;
+            const int lo = clamp(d.xb + q, 0, n - 1), hi = clamp(d.xb + q + 16, 0, n - 1);
+            xl[i][q] = on ? (gu ? x[ib + lo] : hid[ib + lo]) : 0.0;
+            xh[i][q] = on ? (gu ? x[ib + hi] : hid[ib + hi]) : 0.0;
+        }
+    }
+    WRef wa = WRef(addr(eb + (gu ? 0u : 8u))), wb = WRef(addr(eb + 4u));   // gate (or down), up
+    const float s13 = gu ? esc(eb, 19u) : 1.0;
+    const int o0 = t * p.rpw, o1 = min(o0 + p.rpw, O), yko = p.S * p.K * p.I;
+    for (int r0 = o0; r0 < o1; r0 += RR) {
+        float ag[RR], au[RR];
+        [[unroll]] for (int q = 0; q < RR; q++) {
+            const uint o = uint(min(r0 + q, o1 - 1)), rb = o * rws;
+            ag[q] = 0.0; au[q] = 0.0;
+            uint cg[NW], cu[NW], ga[NW], gb[NW], ua[NW], ub[NW];
+            [[unroll]] for (int i = 0; i < NW; i++) {   // the loads first, all of them in flight
+                const uint w = min(lane + uint(i) * sgs, rws - 1u);
+                cg[i] = wa.v[rb + w]; ga[i] = wa.v[rb + s0[i]]; gb[i] = FMT == 120 ? 0u : wa.v[rb + s1[i]];
+                if (gu) { cu[i] = wb.v[rb + w]; ua[i] = wb.v[rb + s0[i]]; ub[i] = FMT == 120 ? 0u : wb.v[rb + s1[i]]; }
+            }
+            [[unroll]] for (int i = 0; i < NW; i++) {
+                if (!cw[i]) continue;
+                [[unroll]] for (int m = 0; m < 2; m++) {
+                    if (m == 1 && !gu) break;
+                    const uint c = m == 0 ? cg[i] : cu[i], wa0 = m == 0 ? ga[i] : ua[i], wa1 = m == 0 ? gb[i] : ub[i];
+                    float r;
+                    if (IQ4) {
+                        float dot = 0.0;
+                        [[unroll]] for (int q = 0; q < 4; q++) { const vec2 v = lut[(c >> (8 * q)) & 255u]; dot += v.x * xl[i][q] + v.y * xh[i][q]; }
+                        if (FMT == 123) {
+                            const uint sb = ax[i], ls = ((wa1 >> (4u * sb)) & 15u) | (((wa0 >> (16u + 2u * sb)) & 3u) << 4);
+                            r = h16(wa0, 0u) * (float(ls) - 32.0) * dot;
+                        } else r = h16(wa0, ax[i]) * dot;
+                    } else {   // Q5_1: d * sum(q x) + m * sum(x)
+                        const uint jj = ax[i];
+                        float dot = 0.0;
+                        [[unroll]] for (int q = 0; q < 4; q++) {
+                            const uint by = (c >> (8 * q)) & 255u, j0 = jj + uint(q);
+                            const float ql = float((by & 15u) | (((wa1 >> j0) & 1u) << 4));
+                            const float qh = float((by >> 4) | (((wa1 >> (j0 + 16u)) & 1u) << 4));
+                            dot += ql * xl[i][q] + qh * xh[i][q];
+                        }
+                        r = h16(wa0, 0u) * dot + h16(wa0, 16u) * (xl[i].x + xl[i].y + xl[i].z + xl[i].w + xh[i].x + xh[i].y + xh[i].z + xh[i].w);
+                    }
+                    if (m == 0) ag[q] += r; else au[q] += r;
+                }
+            }
+        }
+        [[unroll]] for (int q = 0; q < RR; q++) {
+            const float g = subgroupAdd(ag[q]), u = gu ? subgroupAdd(au[q]) : 0.0;
+            const int o = r0 + q;
+            if (lane != 0u || o >= o1) continue;
+            if (gu) hid[j * p.I + o] = act(g, u, s13);
+            else hid[yko + j * p.D + o] = g;
+        }
+    }
+}

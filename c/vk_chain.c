@@ -129,6 +129,7 @@ typedef struct {
     VkPipeline moe_f[3][10]; uint8_t moe_f_tried[3][10];      /* chain_moe.comp for one of our formats (FMTC 1, 2, 4), by staging size */
     VkShaderModule mod_moe_gv; VkPipeline moe_gv[3][10]; uint8_t moe_gv_tried[3][10];   /* chain_moe_gv.comp: a decode's passes in our formats */
     VkShaderModule mod_moe_nv; VkPipeline moe_nv[16][2]; uint8_t moe_nv_tried[16][2], moe_nv_mod_tried;   /* chain_moe_nv.comp, by (words a lane, pass) */
+    VkShaderModule mod_moe_q4; VkPipeline moe_q4[16][2][3]; uint8_t moe_q4_tried[16][2][3], moe_q4_mod_tried;   /* chain_moe_q4.comp, by (words a lane, pass, format) */
     VkPipeline moe_gvq[10][17]; uint8_t moe_gvq_tried[10][17];   /* its int4 fast path (HQ), by staging and steps a lane */
     VkShaderModule mod_moe_i8; VkPipeline moe_i8[10]; uint8_t moe_i8_tried[10];   /* chain_moe_i8.spv, by its codes' size */
     struct { int8_t i8, b; uint8_t tg, td, tried; VkPipeline p; } moe_bt[32]; int moe_nbt;   /* the block formats' of one layer's types (BTG, BTD) */
@@ -3244,6 +3245,28 @@ static VkPipeline moe_nv_pipe(int v, int n) {
     int32_t sv[2] = {nw, v ? 2 : 1};
     return KC.moe_nv[nw][v] = make_coop_pipe(KC.mod_moe_nv, sv, 2);
 }
+static int g_moe_q4 = -1;
+int vkc_moe_q4(int on) {
+    if (g_moe_q4 < 0) { const char *e = getenv("COLI_VK_MOE_Q4"); g_moe_q4 = !(e && *e == '0'); }
+    int was = g_moe_q4;
+    if (on >= 0) g_moe_q4 = on;
+    return was;
+}
+/* chain_moe_q4.comp's pipeline for pass v (0 gate and up, 1 down) of a matrix of format fmt (123 IQ4_XS, 120 IQ4_NL,
+ * 107 Q5_1) and n inputs: its words a row by the format's blocks, a lane's at most ceil of those over 64 */
+static VkPipeline moe_q4_pipe(int v, int fmt, int n) {
+    const int f = fmt == 123 ? 0 : fmt == 120 ? 1 : fmt == 107 ? 2 : -1;
+    if (f < 0 || !vkc_moe_q4(-1) || KC.core.coop_sg != 64) return VK_NULL_HANDLE;
+    const int words = f == 0 ? (n % 256 ? 0 : n / 256 * 34) : f == 1 ? (n % 64 ? 0 : n / 32 * 18 / 4) : (n % 32 ? 0 : n / 32 * 6);
+    const int nw = (words + 63) / 64;
+    if (!words || nw < 1 || nw > 15) return VK_NULL_HANDLE;
+    if (KC.moe_q4[nw][v][f] || KC.moe_q4_tried[nw][v][f]) return KC.moe_q4[nw][v][f];
+    KC.moe_q4_tried[nw][v][f] = 1;
+    if (!KC.mod_moe_q4 && !KC.moe_q4_mod_tried) { KC.moe_q4_mod_tried = 1; KC.mod_moe_q4 = load_module(KC.core.spv_path, "chain_moe_q4.spv"); }
+    if (!KC.mod_moe_q4) return VK_NULL_HANDLE;
+    int32_t sv[3] = {nw, v ? 2 : 1, fmt};
+    return KC.moe_q4[nw][v][f] = make_coop_pipe(KC.mod_moe_q4, sv, 3);
+}
 int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBuf *y, const VkcMoe *p) {
     KC.kind = PK_MOE;
     int sn = p->stage_n ? p->stage_n : p->D > p->I ? p->D : p->I;
@@ -3321,6 +3344,25 @@ int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBu
         grid((uint64_t)p->S * p->K * ((p->D + rp1 - 1) / rp1), &gx, &gy);
         if (!record(nv1, bn, 5, &pc, sizeof pc, gx, gy, 1)) return 0;
         KC.st.moe_nv++;
+        pc.mode = 2;
+        VkcBind bs[7] = {B(NULL, 0), B(ids, 0), B(w, 0), B(table, 0), B(hid, 0), B(y, 1), bt};
+        grid((uint64_t)p->S * ((p->D + 255) / 256), &gx, &gy);
+        return record(mg, bs, 7, &pc, sizeof pc, gx, gy, 1);
+    }
+    /* IQ4_XS gate and up with IQ4_NL, Q5_1 or IQ4_XS down (mradermacher's Inkling-2-Mini IQ4_XS and its uncensored
+     * one): chain_moe_q4.comp's passes as chain_moe_nv's, the sum below as before (COLI_VK_MOE_Q4=0: off) */
+    VkPipeline q40 = p->blocks && p->gfmt == 123 && (p->dfmt == 120 || p->dfmt == 107 || p->dfmt == 123) ? moe_q4_pipe(0, p->gfmt, p->D) : VK_NULL_HANDLE,
+               q41 = q40 ? moe_q4_pipe(1, p->dfmt, p->I) : VK_NULL_HANDLE;
+    if (q40 && q41) {
+        VkcBind bn[5] = {B(x, 0), B(ids, 0), B(w, 0), B(table, 0), B(hid, 1)};
+        const int rp0 = 8, rp1 = 16;   /* chain_moe_nv's */
+        pc.rpw = rp0;
+        grid((uint64_t)p->S * p->K * ((p->I + rp0 - 1) / rp0), &gx, &gy);
+        if (!record(q40, bn, 5, &pc, sizeof pc, gx, gy, 1)) return 0;
+        pc.mode = 1; pc.rpw = rp1;
+        grid((uint64_t)p->S * p->K * ((p->D + rp1 - 1) / rp1), &gx, &gy);
+        if (!record(q41, bn, 5, &pc, sizeof pc, gx, gy, 1)) return 0;
+        KC.st.moe_q4++;
         pc.mode = 2;
         VkcBind bs[7] = {B(NULL, 0), B(ids, 0), B(w, 0), B(table, 0), B(hid, 0), B(y, 1), bt};
         grid((uint64_t)p->S * ((p->D + 255) / 256), &gx, &gy);

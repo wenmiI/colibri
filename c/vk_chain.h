@@ -482,6 +482,8 @@ int  vkc_relattn_gqa(int on);     /* COLI_VK_RELATTN_GQA (on): a KV head's three
 int  vkc_relattn_t(int on);
 /* COLI_VK_MOE_NV (on): a decode step's NVFP4 experts on chain_moe_nv.comp (vkc_moe); returns the setting before, -1 reads it */
 int  vkc_moe_nv(int on);
+/* COLI_VK_MOE_Q4 (on): a decode step's IQ4_XS gate/up experts with IQ4_NL, Q5_1 or IQ4_XS down on chain_moe_q4.comp */
+int  vkc_moe_q4(int on);
 int  vkc_relattn_t_ready(void);
 /* The attention split at a position (the K/V past the device's mirror, inkling2_chain.h): with tmin > 0 the next
  * vkc_relattn calls read only positions tmin.. of the ring (chain_relattn_coop5.comp; others decline, so a split step
@@ -1001,6 +1003,7 @@ typedef struct {
     unsigned long long attn_dec_gqa;   /* of them, a KV head's query heads a workgroup (its grouped mode) */
     unsigned long long moe_gv;         /* routed-expert decode steps in our formats on chain_moe_gv.comp */
     unsigned long long moe_nv;         /* of the decode steps' experts, on chain_moe_nv.comp (NVFP4) */
+    unsigned long long moe_q4;         /* of them, on chain_moe_q4.comp (IQ4_XS gate/up; IQ4_NL, Q5_1, IQ4_XS down) */
     unsigned long long tile_wide;      /* of the tile GEMMs, a GGUF's on 128 x 128 tiles (qmatmul_gemm_bdcw.comp) */
     unsigned long long grp_wide;       /* of the grouped expert GEMMs, those at the wider item (qmatmul_grp*_bdcw.comp) */
     unsigned long long grp_tall;     /* of those, tall items (qmatmul_grp*_bdcw_t.spv) */

@@ -3797,6 +3797,20 @@ static void test_moe_rows(int tg, int td, int S, int K, int E, int D, int I) {
                 printf("moe %s/%s S %d K %d on chain_moe_nv: max |diff| %.3g of %.3g against chain_moe's block form\n",
                        gq_type_name(tg), gq_type_name(td), S, K, mn, ref);
             }
+            /* IQ4_XS / IQ4_NL / Q5_1: chain_moe_q4.comp took vkc_moe; chain_moe's block form the same within float sums' order */
+            if (s1.moe_q4 > s0.moe_q4) {
+                const int wq = vkc_moe_q4(0);
+                vkc_moe_set_idot(0);
+                int okq = vkc_begin() && vkc_moe(xb, ib, wb, tb, hb, y1, &mp) && vkc_submit(1);
+                vkc_moe_set_idot(-1);
+                vkc_moe_q4(wq);
+                double mq = 0;
+                for (size_t i = 0; i < (size_t)S * D; i++) { double d = fabs((double)a[i] - b[i]); if (d > mq) mq = d; }
+                CHECK(okq && mq <= 1e-4 * (ref > 1 ? ref : 1), "moe %s/%s S %d on chain_moe_q4: max |diff| %.3g of %.3g against chain_moe's",
+                      gq_type_name(tg), gq_type_name(td), S, mq, ref);
+                printf("moe %s/%s S %d K %d on chain_moe_q4: max |diff| %.3g of %.3g against chain_moe's block form\n",
+                       gq_type_name(tg), gq_type_name(td), S, K, mq, ref);
+            }
             /* the wider item (qmatmul_grp*_bdcw) from 32 rows an expert on average */
             const char *we = getenv("COLI_VK_GRP_WIDE");
             if (coop && !(we && *we)) CHECK(wide == (S * K >= 32 * E), "moe rows %s/%s S %d K %d E %d: %s the wider item", gq_type_name(tg),
@@ -5476,6 +5490,12 @@ int main(int argc, char **argv) {
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 200, 4, 12, 512, 256);
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 300, 8, 16, 576, 320);
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 1, 8, 16, 2304, 1152);   /* a decode step at Inkling-2-Mini's shape (chain_moe_nv) */
+        /* mradermacher's Inkling-2-Mini IQ4_XS (and its uncensored one) at a decode step and a verify's rows (chain_moe_q4) */
+        test_moe_rows(GQ_IQ4_XS, GQ_IQ4_NL, 1, 8, 16, 2304, 1152);
+        test_moe_rows(GQ_IQ4_XS, GQ_IQ4_NL, 3, 8, 16, 2304, 1152);
+        test_moe_rows(GQ_IQ4_XS, GQ_Q5_1, 1, 8, 16, 2304, 1152);
+        test_moe_rows(GQ_IQ4_XS, GQ_Q5_1, 3, 8, 16, 2304, 1152);
+        test_moe_rows(GQ_IQ4_XS, GQ_IQ4_XS, 2, 8, 16, 2304, 1280);
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 3, 8, 16, 576, 320);
         /* and our own formats: int8 rows, int4 rows, int4 per 64 and per 32 (qmatmul_grp_q.comp) */
         test_moe_rows_q(1, 0, 40, 4, 12, 512, 256);
