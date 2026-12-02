@@ -903,6 +903,95 @@ static void promote(int layer, int e) {
     pthread_mutex_unlock(&T.mx);
 }
 
+/* Between two requests (the engine idle, nothing in flight): a host pool that holds only what the device leaves
+ * (not T.full) keeps the experts the warm start put there for good, so a conversation that routes them reads them
+ * over PCIe every token: Inkling-2-Mini Q4_K_XL's resident set came from a code-heavy history and its prose decoded
+ * at 21.7 tok/s against 32.3 for code. Here, layer by layer, the pool's hottest trade places with the device's
+ * coldest of the same layer (the same forms and rooms) where they beat them by VKT_UP_MARGIN routings: the device's
+ * expert is freed, the pool's copied up into new tensors like it by the copy engine (coli_vk_tensor_copy, synchronous)
+ * and freed, and the device's former expert goes down into the pool from the engine's RAM or disk (T.c.load), ~4.5 ms
+ * a trade. At most `max` trades (COLI_VK_TIER_REBALANCE, 512; 0 off), and once waiting() says a request waits, none
+ * past `budget` seconds. Inkling-2-Mini Q4_K_XL, Hermes-shaped prose: 274 trades after the first reply (1.2 s), 64 and
+ * 35 after the next; prose 25.9 -> 41.3 / 41.7 tok/s. Returns how many. */
+int vkt_rebalance(int max, double budget, int (*waiting)(void)) {
+    static int lim = -2;
+    if (lim == -2) { const char *e = getenv("COLI_VK_TIER_REBALANCE"); lim = e && *e ? atoi(e) : 512; }
+    if (max < 0 || max > lim) max = lim;
+    if (!T.on || T.full || max <= 0 || !T.dmax[2] || !T.c.load || T.inflight || T.d2) return 0;
+    pthread_mutex_lock(&T.mx);
+    int idle = !T.qn && !T.busy;
+    pthread_mutex_unlock(&T.mx);
+    if (!idle) return 0;
+    struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+    quiesce();
+    const int E = T.c.experts;
+    /* every layer's pairs (its pool's i-th hottest, its device's i-th coldest), the biggest gains first across layers */
+    typedef struct { int l, p, v; uint64_t gain; } Trade;
+    int done = 0, np = 0, *hot = malloc((size_t)E * sizeof(int)), *cold = malloc((size_t)E * sizeof(int));
+    Trade *tr = malloc((size_t)T.main_layers * E * sizeof(Trade));
+    if (!hot || !cold || !tr) { free(hot); free(cold); free(tr); return 0; }
+    for (int l = 0; l < T.main_layers; l++) {
+        if (kind_of(l)) continue;
+        int nh = 0, nc = 0;
+        for (int e = 0; e < E; e++) {
+            const VSlot *v = slot(l, e);
+            if (v->state != VS_RESIDENT || v->dev != 0 || v->up || v->hex || !v->ex) continue;
+            if (v->host) hot[nh++] = e; else cold[nc++] = e;
+        }
+        /* the pool's hottest first, the device's coldest first (insertion sorts: a layer's 128) */
+        for (int i = 1; i < nh; i++) for (int j = i; j > 0 && score(slot(l, hot[j])) > score(slot(l, hot[j - 1])); j--) {
+            int t = hot[j]; hot[j] = hot[j - 1]; hot[j - 1] = t;
+        }
+        for (int i = 1; i < nc; i++) for (int j = i; j > 0 && score(slot(l, cold[j])) < score(slot(l, cold[j - 1])); j--) {
+            int t = cold[j]; cold[j] = cold[j - 1]; cold[j - 1] = t;
+        }
+        for (int i = 0; i < nh && i < nc; i++) {
+            const VSlot *p = slot(l, hot[i]), *v = slot(l, cold[i]);
+            if (p->heat < v->heat + VKT_UP_MARGIN || score(p) <= score(v)) break;
+            tr[np++] = (Trade){l, hot[i], cold[i], score(p) - score(v)};
+        }
+    }
+    free(hot); free(cold);
+    for (int i = 1; i < np; i++) for (int j = i; j > 0 && tr[j].gain > tr[j - 1].gain; j--) { Trade t = tr[j]; tr[j] = tr[j - 1]; tr[j - 1] = t; }
+    for (int i = 0; i < np && done < max; i++) {
+        if (waiting && waiting()) {   /* a request waits: past the budget it goes first */
+            struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+            if ((double)(t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) * 1e-9 >= budget) break;
+        }
+        const int l = tr[i].l;
+        VSlot *p = slot(l, tr[i].p), *v = slot(l, tr[i].v);
+        VktExpertSrc src; void *h = NULL;
+        if (!T.c.load(T.c.load_ctx, l, tr[i].v, &src, &h)) continue;   /* the device's expert must be had again below */
+        ColiVkTensor *pt[3], *nt[3] = {NULL, NULL, NULL}, *ht[3] = {NULL, NULL, NULL};
+        coli_vk_xb_expert_tensors(p->ex, &pt[0], &pt[1], &pt[2]);
+        coli_vk_xb_expert_free(v->ex); v->ex = NULL;   /* its room for the pool's expert */
+        int ok = 1;
+        for (int k = 0; k < 3 && ok; k++) ok = pt[k] && coli_vk_tier_tensor_like(0, &nt[k], pt[k], pad_w_of(l, k == 2), pad_s_of(l, k == 2));
+        ok = ok && coli_vk_tensor_copy(nt, pt, 3);
+        ColiVkExpert *up = ok ? coli_vk_xb_expert(nt[0], nt[1], nt[2]) : NULL;
+        if (!up) {   /* no trade: the device's expert back where it was, and no more */
+            for (int k = 0; k < 3; k++) if (nt[k]) coli_vk_tensor_free(nt[k]);
+            ColiVkTensor *bt[3];
+            v->ex = upload(0, l, src.g, src.u, src.d, src.gs, src.us, src.ds, bt) > 0 ? coli_vk_xb_expert(bt[0], bt[1], bt[2]) : NULL;
+            if (!v->ex) { v->state = VS_NONE; T.resident--; T.dres[0]--; }
+            note_change(l * E + tr[i].v);
+            if (T.c.release) T.c.release(T.c.load_ctx, h);
+            break;
+        }
+        coli_vk_xb_expert_free(p->ex);   /* the pool's room for the device's former expert */
+        p->ex = up; p->host = 0;
+        ColiVkExpert *down = upload(2, l, src.g, src.u, src.d, src.gs, src.us, src.ds, ht) > 0 ? coli_vk_xb_expert(ht[0], ht[1], ht[2]) : NULL;
+        if (T.c.release) T.c.release(T.c.load_ctx, h);
+        if (down) { v->ex = down; v->host = 1; }
+        else { v->state = VS_NONE; T.resident--; T.dres[2]--; }   /* the CPU's from here on */
+        note_change(l * E + tr[i].p); note_change(l * E + tr[i].v);
+        T.ups++; T.evictions++; done++;
+    }
+    free(tr);
+    if (done) publish();
+    return done;
+}
+
 /* ---- warm start ------------------------------------------------------------------ */
 static const uint32_t *const *g_plan_heat;
 static int g_plan_E;

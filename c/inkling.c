@@ -5172,6 +5172,13 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
     }
 #ifdef COLI_VULKAN
     ink_vk_report(); ink_vk_tier_report(m, "turn"); inkc_report(m);
+    {   /* the pool's experts this conversation routes up to the device (vkt_rebalance): all of them while no request
+         * waits, a quarter of a second once one does */
+        const double tr0 = now_s();
+        const int nt = vkt_rebalance(-1, 0.25, coli_stdin_readable);
+        if (nt) fprintf(stderr, "[VK] tier inkling: %d experts traded places between the host pool and the device in %.2f s "
+                                "(COLI_VK_TIER_REBALANCE)\n", nt, now_s() - tr0);
+    }
 #elif defined(COLI_CUDA)
     ink_vk_tier_report(m, "turn");
 #endif

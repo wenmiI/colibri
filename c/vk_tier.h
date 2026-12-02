@@ -294,6 +294,10 @@ int  vkt_resident(int layer, int eid);
  * with a single MoE layer never does; such an engine calls this at its first MoE layer. */
 void vkt_begin_forward(void);
 void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long long disk_loads);
+/* Between two requests, nothing in flight (the engine thread): a partial host pool's hottest experts trade places
+ * with the device's coldest of the same layer (vk_tier.c); at most max (-1: COLI_VK_TIER_REBALANCE's, 512), and none
+ * past budget seconds once waiting() (NULL: never) says a request waits. How many. */
+int  vkt_rebalance(int max, double budget, int (*waiting)(void));
 /* Sizing helpers for engines: bytes one expert takes on the device in a source format. */
 size_t vkt_expert_bytes(int hidden, int inter, VktFmt gate_up, VktFmt down);
 /* Streaming: how many rows an engine hands one vkt_issue for a step of S rows whose
@@ -426,6 +430,7 @@ static inline int  vkt_join_sum(const float **r, const float *w, const float **s
 static inline int  vkt_resident(int l,int e){(void)l;(void)e;return 0;}
 static inline void vkt_begin_forward(void){}
 static inline void vkt_report(const char *s,unsigned long long r,unsigned long long d){(void)s;(void)r;(void)d;}
+static inline int  vkt_rebalance(int n,double b,int(*w)(void)){(void)n;(void)b;(void)w;return 0;}
 static inline size_t vkt_expert_bytes(int h,int i,VktFmt a,VktFmt b){(void)h;(void)i;(void)a;(void)b;return 0;}
 static inline int  vkt_step_rows(int S,int b){return S<b?S:b;}
 static inline int  vkt_stream_prefetch(int l,int S){(void)l;(void)S;return 0;}
