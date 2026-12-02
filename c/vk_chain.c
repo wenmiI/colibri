@@ -151,6 +151,7 @@ typedef struct {
     int rows_tried;
     int discrete;                     /* a discrete card: vkc_prewarm's default */
     int gv2_all;                      /* chain_gemv2 for every int8 decode matrix it takes (COLI_VK_CHAIN_GEMV2=1, or not NVIDIA) */
+    int nvidia;                       /* the device is NVIDIA's (the rules measured there and not elsewhere) */
     VkPipeline pipe[P_NPIPE];
     VkPipeline gemm[VKC_GEMM_MAX]; int gemm_bm[VKC_GEMM_MAX], gemm_bn[VKC_GEMM_MAX], ngemm;
     VkPipeline gemm_sk[2]; int gemm_sk_bm[2], gemm_sk_bn[2];   /* the GEMM of a matrix of few outputs: <= 32, <= 128 (COLI_VK_GEMM_SKINNY) */
@@ -618,6 +619,7 @@ int vkc_init(void) {
          * was faster for all but a few long rows (matmul_in) */
         const char *g2 = getenv("COLI_VK_CHAIN_GEMV2");
         KC.gv2_all = (g2 && *g2 == '1') || pp.vendorID != 0x10DE;
+        KC.nvidia = pp.vendorID == 0x10DE;
     }
     KC.align = KC.core.ssbo_align > 16 ? KC.core.ssbo_align : 16;
     VkDescriptorSetLayoutBinding b[VKC_BIND];
@@ -1708,9 +1710,11 @@ static int moe_i8_type(int fmt);
 static VkPipeline bdv8_pipe(int t, int nr, int rowWords, int I) {
     if (!(KC.idot_set >= 0 ? KC.idot_set && KC.idot : KC.idot == 2) || !KC.mod_bd || nr < 1 || nr > 4 || I % 32 ||
         !moe_i8_type(100 + t) || ((t == 12 || t == 13) && rowWords % 4)) return VK_NULL_HANDLE;
-    /* IQ4_XS and IQ4_NL look their values up: one row ran slower so (10240 x 2560 on an RTX
-     * PRO 4000, 44.2 -> 46.8 us), two or more faster (three 80.8 -> 58.0) */
-    if ((t == 20 || t == 23) && nr < 2 && KC.idot_set < 0) return VK_NULL_HANDLE;
+    /* IQ4_XS and IQ4_NL look their values up: on NVIDIA one row ran slower so (10240 x 2560 on an
+     * RTX PRO 4000, 44.2 -> 46.8 us), two or more faster (three 80.8 -> 58.0). On an RX 9060 XT
+     * (RADV) one row is 2.5x faster in the integer form (3072 x 2304 IQ4_XS 27.7 -> 11.1 us, 2304 x
+     * 3072 28.0 -> 13.6): the uncensored Inkling-2-Mini IQ4_XS decoded 31.2 -> 44.6 tok/s */
+    if ((t == 20 || t == 23) && nr < 2 && KC.idot_set < 0 && KC.nvidia) return VK_NULL_HANDLE;
     int b = codes_of(I);
     if (b >= KC_STAGES) return VK_NULL_HANDLE;
     int xq = kc_codes[b];
