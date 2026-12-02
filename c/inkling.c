@@ -4424,13 +4424,19 @@ static void pi_top(PI *c, int n, int k) {
  * 0.5-0.99), 2.2 ms a token. */
 #define SAMPLE_TOPK 1024
 /* the distribution sample_logits draws from: the weights of its tokens in c[0..k) (returned), their sum in *acc;
- * c holds n entries, best is the argmax */
+ * c holds n entries, best is the argmax. Only the tokens within 30 temperatures of the best are weighed: one below
+ * weighs less than e^-30 of it (Inkling-2's whole vocabulary at most 2e-8 of the sum, and never in a top-p nucleus),
+ * so the exps, the selection and the sort see the few hundred that matter, not 200058 (2.2 -> 0.1 ms a token) */
 static int sample_nucleus(const float *logit, int n, float temp, float top_p, int best, PI *c, double *acc_out) {
+    const float floor = logit[best] - 30.f * temp;
     double sum = 0;
-    for (int i = 0; i < n; i++) {
-        c[i].p = expf((logit[i] - logit[best]) / temp);
-        c[i].i = i; sum += c[i].p;
-    }
+    int m = 0;
+    for (int i = 0; i < n; i++)
+        if (logit[i] >= floor) {
+            c[m].p = expf((logit[i] - logit[best]) / temp);
+            c[m].i = i; sum += c[m].p; m++;
+        }
+    n = m;
     const int nucleus = top_p > 0.f && top_p < 1.f;
     double cut = nucleus ? top_p * sum : sum;
     double acc = 0; int k = 0, whole = 1;
