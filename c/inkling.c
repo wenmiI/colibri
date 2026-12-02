@@ -4423,12 +4423,9 @@ static void pi_top(PI *c, int n, int k) {
  * 17.4 tok/s against 31.6 greedy (RX 9060 XT). The same pick as that sort for every draw of a test (0.3-1.5, top-p
  * 0.5-0.99), 2.2 ms a token. */
 #define SAMPLE_TOPK 1024
-static int sample_logits(const float *logit, int n, float temp, float top_p) {
-    coli_logit_dump(logit, n);
-    int best = 0;
-    for (int i = 1; i < n; i++) if (logit[i] > logit[best]) best = i;
-    if (temp <= 0.f) return best;
-    PI *c = malloc((size_t)n * sizeof(PI));
+/* the distribution sample_logits draws from: the weights of its tokens in c[0..k) (returned), their sum in *acc;
+ * c holds n entries, best is the argmax */
+static int sample_nucleus(const float *logit, int n, float temp, float top_p, int best, PI *c, double *acc_out) {
     double sum = 0;
     for (int i = 0; i < n; i++) {
         c[i].p = expf((logit[i] - logit[best]) / temp);
@@ -4447,11 +4444,47 @@ static int sample_logits(const float *logit, int n, float temp, float top_p) {
         if (nucleus) qsort(c, n, sizeof(PI), pi_desc);
         while (k < n && acc < cut) acc += c[k++].p;
     }
+    *acc_out = acc;
+    return k;
+}
+static int sample_logits(const float *logit, int n, float temp, float top_p) {
+    coli_logit_dump(logit, n);
+    int best = 0;
+    for (int i = 1; i < n; i++) if (logit[i] > logit[best]) best = i;
+    if (temp <= 0.f) return best;
+    PI *c = malloc((size_t)n * sizeof(PI));
+    double acc;
+    const int k = sample_nucleus(logit, n, temp, top_p, best, c, &acc);
     double r = rng_next() * acc, run = 0;
     int pick = c[0].i;
     for (int i = 0; i < k; i++) { run += c[i].p; if (run >= r) { pick = c[i].i; break; } }
     free(c);
     return pick;
+}
+/* Speculative sampling's test of a draft d (INK2_MTP's drafts are single tokens: all their probability on d): d
+ * kept with the probability sample_logits' distribution gives it, else a token from that distribution without d.
+ * What comes out follows that distribution exactly (Leviathan et al. 2023, Chen et al. 2023), so a sampled request
+ * reads the same text with the drafter as without, in distribution. temp <= 0: kept if d is the argmax. */
+static int sample_keep(const float *logit, int n, float temp, float top_p, int d, int *kept) {
+    int best = 0;
+    for (int i = 1; i < n; i++) if (logit[i] > logit[best]) best = i;
+    if (temp <= 0.f) { *kept = best == d; return best; }
+    PI *c = malloc((size_t)n * sizeof(PI));
+    double acc, pd = 0;
+    const int k = sample_nucleus(logit, n, temp, top_p, best, c, &acc);
+    for (int i = 0; i < k; i++) if (c[i].i == d) { pd = c[i].p; break; }
+    if (pd > 0 && rng_next() * acc < pd) { free(c); *kept = 1; return d; }
+    *kept = 0;
+    double r = rng_next() * (acc - pd), run = 0;
+    int pick = -1;
+    for (int i = 0; i < k; i++) {
+        if (c[i].i == d) continue;
+        if (pick < 0) pick = c[i].i;
+        run += c[i].p;
+        if (run >= r) { pick = c[i].i; break; }
+    }
+    free(c);
+    return pick < 0 ? best : pick;
 }
 
 /* REP_PEN, or the engine's default: 1.1 for Inkling, off for Inkling-2. Its tool calls repeat the
@@ -5062,11 +5095,12 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
     float rep = ink_rep_pen(m);
     int hist[128], nhist = 0;
     for (int i = (np > 128 ? np - 128 : 0); i < np; i++) hist[nhist++] = ids[i];
-    if (m->mtp && q->temp <= 0.f && rep == 1.f && q->logprobs == 0 && !m->mux_rows && q->max_tok > 0) {
-        /* INK2_MTP, a greedy request: the target's token, then the drafter's blocks it keeps
-         * (inkling2_mtp.h); each block's tokens go out in order */
+    if (m->mtp && (q->temp <= 0.f || ink2m_samples(m)) && rep == 1.f && q->logprobs == 0 && !m->mux_rows && q->max_tok > 0) {
+        /* INK2_MTP: the target's token, then the drafter's blocks it keeps (inkling2_mtp.h; a sampled request's
+         * drafts kept by sample_keep, on the chain); each block's tokens go out in order */
         int blk[INK2M_MAXB], nblk = 1, fed = np, stop = 0;
-        blk[0] = sample_logits(logit, c->unpad_vocab, 0.f, 1.f);
+        m->mtp->temp = q->temp > 0.f ? q->temp : 0.f; m->mtp->top_p = q->top_p;
+        blk[0] = sample_logits(logit, c->unpad_vocab, m->mtp->temp, q->top_p);
         free(logit); logit = NULL;
         while (!stop) {
             for (int j = 0; j < nblk && !stop; j++) {
@@ -5086,6 +5120,8 @@ static int serve_one(Model *m, Tok *T, SReq *q) {
             const int last = blk[nblk - 1];
             nblk = ink2m_step(m, last, fed, blk); fed += nblk; forwards++;
         }
+        m->mtp->temp = 0.f;
+        ink2m_report(m);   /* the drafter's running totals, a request at a time */
     } else
     for (int s = 0; s < q->max_tok && !cancelled; s++) {
         apply_rep_penalty(logit, c->unpad_vocab, hist, nhist, rep);

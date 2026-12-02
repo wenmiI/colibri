@@ -53,6 +53,7 @@ typedef struct Ink2Mtp {
     int64_t fused_cap;        /* rows it holds */
     int fS;                   /* the rows of the forward being captured, 0 = none */
     int max_t;
+    float temp, top_p;        /* the request's sampling (serve_one): 0 greedy; a draft kept as sample_keep decides */
     unsigned long long steps, drafted, kept;
     double t_draft, t_verify, t_redo;
     void *mc;                 /* the drafter on the Vulkan chain (Ink2Mc, g_ink2mc), NULL = none yet */
@@ -71,6 +72,8 @@ typedef struct Ink2Mtp {
 } Ink2Mtp;
 
 static int ink2m_wanted(void) { const char *e = getenv("INK2_MTP"); return e && *e == '1'; }
+static int sample_logits(const float *logit, int n, float temp, float top_p);                 /* inkling.c */
+static int sample_keep(const float *logit, int n, float temp, float top_p, int d, int *kept);
 
 static float *ink2m_vec(Model *m, const char *name, int n) {
     if (st_numel(&m->S, name) != n) { fprintf(stderr, "inkling2 mtp: %s is not %d values\n", name, n); exit(1); }
@@ -462,12 +465,14 @@ typedef struct {
     int said_ctx;
 } Ink2Mc;
 
-/* INK2_MTP_CTX: the context positions the drafter's global layer sees (its last ones; 0 = all of them). Its cache is
- * float32, KV * hd floats a position for K and V: all of a 1048576-position context is 8 GiB, a quarter of it 2.
- * The drafts only propose, so a window changes how many a verify keeps, never the text. */
+/* INK2_MTP_CTX: the context positions the drafter's global layer sees (its last ones; 0 = all of them; 4096 unset). Its
+ * cache is float32, KV * hd floats a position for K and V: all of a 1048576-position context is 8 GiB, a quarter of it 2,
+ * and a draft reads it all for each of its rows' heads. Served at --ctx 1048576 the whole context's cache was refused
+ * and the drafter turned itself off at the first forward. The drafts only propose, so a window changes how many a
+ * verify keeps, never the text. */
 static int ink2mc_ctx_win(void) {
     static int w = -1;
-    if (w < 0) { const char *e = getenv("INK2_MTP_CTX"); w = e && *e ? atoi(e) : 0; if (w < 0) w = 0; }
+    if (w < 0) { const char *e = getenv("INK2_MTP_CTX"); w = e && *e ? atoi(e) : 4096; if (w < 0) w = 0; }
     return w;
 }
 /* a layer's cache rows at the served length, whether a ring and the positions a draft sees (*win, 0 = all) */
@@ -936,12 +941,14 @@ static int ink2m_pick_lk(Ink2Mtp *mt, int n) {
     return best;
 }
 
-/* one plain step: the target's token after `tok` at t */
+/* one plain step: the target's token after `tok` at t (sampled as the request samples) */
 static int ink2m_plain(Model *m, int tok, int t, int *out) {
     float *lg = step_mm(m, &tok, 1, t, NULL, NULL, 0);
     if (!lg) { out[0] = m->c.eos; return 1; }
+    const Ink2Mtp *mt = m->mtp;
     int best = 0;
-    for (int v = 1; v < m->c.unpad_vocab; v++) if (lg[v] > lg[best]) best = v;
+    if (mt->temp > 0.f) best = sample_logits(lg, m->c.unpad_vocab, mt->temp, mt->top_p);
+    else for (int v = 1; v < m->c.unpad_vocab; v++) if (lg[v] > lg[best]) best = v;
     free(lg);
     out[0] = best;
     return 1;
@@ -988,18 +995,17 @@ static int ink2mc_step(Model *m, int tok, int t, int *out) {
     mt->t_verify += now_s() - t1;
     m->kv_len = t + n;
     kv_prefix_record(&m->kvp, ids, t, n);
-    int tf[INK2M_MAXB] = {0};
-    for (int r = 0; r < n; r++) {
-        const float *lr = vl + (int64_t)r * V;
-        int best = 0;
-        for (int v = 1; v < V; v++) if (lr[v] > lr[best]) best = v;
-        tf[r] = best;
-    }
-    free(vl);
+    /* the drafts in order, each kept as the target's token after the rows before it would be (greedy: the argmax;
+     * sampled: sample_keep), the first one not kept replaced by the target's; all kept: the target's token after them */
     int a = 0;
-    while (a < K && ids[1 + a] == tf[a]) a++;
-    for (int j = 0; j < a; j++) out[j] = ids[1 + j];
-    out[a] = tf[a];
+    for (; a < K; a++) {
+        int kept;
+        const int tk = sample_keep(vl + (int64_t)a * V, V, mt->temp, mt->top_p, ids[1 + a], &kept);
+        out[a] = tk;
+        if (!kept) break;
+    }
+    if (a == K) out[K] = sample_logits(vl + (int64_t)K * V, V, mt->temp, mt->top_p);
+    free(vl);
     mt->steps++; mt->drafted += (unsigned long long)K; mt->kept += (unsigned long long)a;
     if (lk) {
         mt->lsteps++; mt->ldrafted += (unsigned long long)K; mt->lkept += (unsigned long long)a;
@@ -1101,6 +1107,16 @@ static int ink2m_step(Model *m, int tok, int t, int *out) {
     }
     free(ring);
     return a + 1;
+}
+
+/* a sampled request through the drafter: the chain's step only (sample_keep over the verify's rows); the CPU's
+ * step keeps the target's greedy tokens */
+static int ink2m_samples(const Model *m) {
+#ifdef COLI_VULKAN
+    return m->mtp && g_vk_chain && g_ink2mc;
+#else
+    (void)m; return 0;
+#endif
 }
 
 static void ink2m_report(const Model *m) {
