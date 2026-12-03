@@ -315,10 +315,12 @@ static inline void ink_glu(const Cfg *c, float *g, const float *u, int64_t n) {
     }
     for (int64_t i = 0; i < n; i++) g[i] = siluf(g[i]) * u[i];
 }
-/* the logits after lm_head: Inkling-2 softcaps them */
+/* the logits after lm_head: Inkling-2 softcaps them. Over the engine's threads where it is a vocabulary's worth: 200058
+ * tanhf on one core took 0.77 ms a decode step while the device waited for the next token (the same values) */
 static inline void ink2_head_post(const Cfg *c, float *lo, int64_t n) {
     if (!c->v2 || c->logit_cap <= 0) return;
     const float cap = c->logit_cap;
+    #pragma omp parallel for schedule(static) if (n >= 65536)
     for (int64_t i = 0; i < n; i++) lo[i] = tanhf(lo[i] / cap) * cap;
 }
 
@@ -3877,6 +3879,9 @@ static InkPinState *ink_pin_state_save(Model *m, InkPinState *reuse){
 #ifdef COLI_CUDA
     ink2cc_sync_cs(m);
 #endif
+#ifdef COLI_VULKAN
+    inkc_sync_cs(m);
+#endif
     for (int j = 0; j < 4; j++)
         for (int i = 0; i < c->n_state; i++)
             memcpy(st->cs[j][i], m->cs[j][i],
@@ -4038,6 +4043,9 @@ static float *step(Model *m, const int *ids, int S, int pos0, int *tf_out) {
 static void ink_seq_swap(Model *m, InkSeq *q) {
 #ifdef COLI_CUDA
     ink2cc_sync_cs(m);
+#endif
+#ifdef COLI_VULKAN
+    inkc_sync_cs(m);
 #endif
     float **K = m->K, **V = m->V; int len = m->kv_len; kv_prefix p = m->kvp;
     m->K = q->K; m->V = q->V; m->kv_len = q->kv_len; m->kvp = q->kvp;
@@ -4699,6 +4707,9 @@ static void ink_park(Model *m, int np, int max_tok) {
     if (!n) return;
 #ifdef COLI_CUDA
     ink2cc_sync_cs(m);
+#endif
+#ifdef COLI_VULKAN
+    inkc_sync_cs(m);
 #endif
     ColiParkPart *p = ink_park_parts(m, &k);
     if (p) coli_park_save(&g_ink_park, &m->kvp, m->kv_len, p, k, n);

@@ -683,6 +683,10 @@ static int inkc_scratch(InkChain *ch, Model *m, int rows) {
 
 /* ---- state between the host and the device ----------------------------------- */
 /* The host wrote its convolution states (zero: state_reset's zeros). */
+/* Before the host reads the convolution states (a pin's or a park's save, a conversation's swap): Inkling-2's chain
+ * keeps them on the device between its steps (ink2c_sync_cs); Inkling's copies them down every step */
+static void ink2c_sync_cs(Model *m);
+static void inkc_sync_cs(Model *m) { if (m->c.v2) ink2c_sync_cs(m); }
 static void inkc_host_wrote(Model *m, int zero) {
     if (m->c.v2) { ink2c_host_wrote(m, zero); return; }
     for (int d = 0; d < 2; d++) {

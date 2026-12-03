@@ -68,6 +68,7 @@
 #define INK2C_SINK_OFF(R) ((2 * (R) + 3) & ~3)
 #define INK2C_HOST 0   /* the host's convolution states are newer than the device's */
 #define INK2C_BOTH 1
+#define INK2C_DEV 2    /* the device's are newer: the host's copy comes down when it reads them (ink2c_sync_cs) */
 
 typedef struct {
     int ok, failed, tried;
@@ -858,6 +859,19 @@ static void ink2c_retry(Model *m) {
     ch->cs_where = INK2C_HOST; ch->host_zero = 0;
     ch->failed = 0; g_vk_chain = g_ink2c_mode ? g_ink2c_mode : 1;
 }
+/* The device's convolution states (INK2C_DEV) down into m->cs before the host reads them: a CPU step, a pin's or a
+ * park's save, a conversation's swap (inkling_chain.h's inkc_sync_cs). A lost device has none to give: ink2c_recover
+ * rebuilds the states from the token ids. */
+static void ink2c_sync_cs(Model *m) {
+    Ink2Chain *ch = ink2c_of(m);
+    if (!ch || !ch->ok || ch->failed || ch->cs_where != INK2C_DEV || !ch->csd_n || vkc_lost_any()) return;
+    if (!vkc_begin() || !vkc_copy(ch->csd, 0, ch->rings, 0, ch->csd_n) || !vkc_submit(1)) return;
+    const Cfg *c = &m->c;
+    const float *csd = (const float *)vkc_ptr(ch->csd);
+    for (int i = 0; i < ch->NS; i++) for (int b = 0; b < 4; b++)
+        memcpy(m->cs[b][i], csd + ch->o_csd[(size_t)b * ch->NS + i], (size_t)ink_cs_cells(c, b, i) * sizeof(float));
+    ch->cs_where = INK2C_BOTH; ch->host_zero = 0;
+}
 static void ink2c_recover(Model *m, int upto) {
     Ink2Chain *ch = ink2c_of(m);
     Cfg *c = &m->c; int D = c->hidden;
@@ -1224,7 +1238,14 @@ static void ink2c_dmoe_done(Ink2Chain *ch, Model *m, int i, int v, int n, int pb
  * xh gets the rows the final norm reads (the output mix applied) when want_x. 0 = not taken:
  * xh is as it was and the caller runs the step on the CPU (after ink2c_recover when the device
  * was lost). 1 = taken. */
+static int ink2c_forward_in(Model *m, float *xh, int S, int pos_base, int want_x, float *logit);
+/* a step the chain declines runs on the CPU, which reads the convolution states: the device's first (ink2c_sync_cs) */
 static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, float *logit) {
+    const int took = ink2c_forward_in(m, xh, S, pos_base, want_x, logit);
+    if (!took) ink2c_sync_cs(m);
+    return took;
+}
+static int ink2c_forward_in(Model *m, float *xh, int S, int pos_base, int want_x, float *logit) {
     if (!g_vk_chain) return 0;
     if (g_vk_chain == COLI_VK_CHAIN_PREFILL && S <= 2) return 0;   /* prompts only: decode on the CPU */
     if (m->mux_rows) return 0;
@@ -1238,6 +1259,7 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
     if (!mirror_ok || pos_base + S > m->max_t || !ink2c_scratch(ch, m, rows) ||
         (want_x && !vkc_reserve(&ch->xd, (size_t)rows * D * sizeof(float), VKC_DOWN))) {
         fprintf(stderr, "[VK] inkling2 chain: device memory for %d rows refused; per-matrix path\n", rows);
+        ink2c_sync_cs(m);   /* the CPU from here on: the states it reads, before the chain lets its buffers go */
         ink2c_free_own(m, ch);
         ch->failed = 1;
         return 0;
@@ -1391,7 +1413,6 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
         ok = ok && ink2c_mix(ch, ch->x, B, ch->o_outq, ch->hq, n, D);
         if (ok && g_ink2mc) ok = ink2mc_capture(m, steps + 1, ch->hq, n) && ink2mc_commit(m, n);
         if (ok && want_x) ok = vkc_copy(ch->xd, 0, ch->hq, 0, (size_t)n * D);
-        if (ok && ch->csd_n) ok = vkc_copy(ch->csd, 0, ch->rings, 0, ch->csd_n);   /* the convolution states, for the host */
         int last = c0 + n == S;
         if (ok && last) {   /* the last row's head; a verify's: every row's, each as a decode step's */
             const int hr = ch->vrows ? n : 1;
@@ -1406,10 +1427,9 @@ static int ink2c_forward(Model *m, float *xh, int S, int pos_base, int want_x, f
         if (!ok) goto lost;
         for (int k = 0; k < ndq; k++) ink2c_dmoe_done(ch, m, dq[2 * k], dq[2 * k + 1], n, pb);
         ndq = 0;
-        const float *csd = (const float *)vkc_ptr(ch->csd);
-        for (int i = 0; i < ch->NS; i++) for (int b = 0; b < 4; b++)
-            memcpy(m->cs[b][i], csd + ch->o_csd[(size_t)b * ch->NS + i], (size_t)ink_cs_cells(c, b, i) * sizeof(float));
-        ch->cs_where = INK2C_BOTH; ch->host_zero = 0;
+        /* the convolution states stay on the device until the host reads them (ink2c_sync_cs): their 3.66 MiB a step
+         * (Inkling-2-Mini) copied down and into m->cs took 0.19 ms of the host's and a copy of the device's a token */
+        ch->cs_where = INK2C_DEV; ch->host_zero = 0;
         if (want_x) memcpy(xfin + (size_t)c0 * D, vkc_ptr(ch->xd), (size_t)n * D * sizeof(float));
         if (last && ch->vrows) {
             memcpy(ch->vlog, vkc_ptr(ch->outd), (size_t)n * c->unpad_vocab * sizeof(float));
