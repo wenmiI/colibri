@@ -3306,6 +3306,16 @@ static int queue_host(int layer, int eid) {
     return 1;
 }
 #endif
+/* A host pool may take the experts the device gives back where the warm start made none: host_init's conditions without
+ * its room (every expert fit the device, so there were none to leave). mradermacher's Inkling-2-Mini IQ4_XS and its
+ * uncensored one fit all 3072 of theirs; past ~100K positions the K/V mirrors took places from the tier, and with no pool
+ * the experts they pushed out ran on the CPU. */
+static int host_spill_ok(void) {
+    const char *e = getenv("COLI_VK_TIER_HOST");
+    const int asked = e && !strcmp(e, "1");
+    return !(e && *e == '0') && !(T.uma && !asked) && T.excl && T.exp_bytes && coli_vk_tier_host_pool() &&
+           !(coli_vk_window_trunk_first_on() && !asked);
+}
 size_t vkt_give_back(size_t bytes) {
 #ifdef VKT_NO_GIVE_BACK
     (void)bytes; return 0;
@@ -3397,7 +3407,7 @@ size_t vkt_give_back(size_t bytes) {
      * 200 of their reads from disk. They come to their places as the routes ask for them, read over PCIe as the pool's
      * others are; the places stay the pool's. */
     int pooled = 0;
-    if (out > 0 && T.dmax[2] > 0 && !T.d2) {
+    if (out > 0 && (T.dmax[2] > 0 || host_spill_ok()) && !T.d2) {
         const double room = (double)(T.h_exact ? T.h_bytes : T.exp_bytes), spare = (double)mem_available() - 4.0 * 1073741824.0;
         pooled = spare > 0 ? (int)(spare / room) : 0;
         if (pooled > out) pooled = out;
