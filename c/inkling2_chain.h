@@ -866,7 +866,7 @@ static void ink2c_sync_cs(Model *m) {
     Ink2Chain *ch = ink2c_of(m);
     if (!ch || !ch->ok || ch->failed || ch->cs_where != INK2C_DEV || !ch->csd_n || vkc_lost_any()) return;
     if (!vkc_begin() || !vkc_copy(ch->csd, 0, ch->rings, 0, ch->csd_n) || !vkc_submit(1)) return;
-    const Cfg *c = &m->c;
+    Cfg *c = &m->c;
     const float *csd = (const float *)vkc_ptr(ch->csd);
     for (int i = 0; i < ch->NS; i++) for (int b = 0; b < 4; b++)
         memcpy(m->cs[b][i], csd + ch->o_csd[(size_t)b * ch->NS + i], (size_t)ink_cs_cells(c, b, i) * sizeof(float));
@@ -1407,9 +1407,17 @@ static int ink2c_forward_in(Model *m, float *xh, int S, int pos_base, int want_x
             }
             /* the MLP's input mix (a later pass: gated with its message), its norm, the router */
             ok = ok && ink2c_mix(ch, ch->res, B, ch->o_mq[i], ch->hq, n, D) &&
-                 (!msg || ink2c_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n)) &&
-                 ink2c_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps) &&
-                 vkc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n);
+                 (!msg || ink2c_loop_gate(ch, m, i, 3, ch->hq, ch->hq, n));
+            /* a decode step's norm, router and pick in one dispatch (vkc_ink2_router) where the experts run here */
+            int routed = 0;
+            if (ok && dl && n <= VKC_DMOE_ROWS) {
+                VkcInk2Router rp = {n, D, ch->dm.K, (int)ch->o_post[i], (int)ch->o_rb[i], (i - ch->dm.lo) * ch->dm.cap * ch->dm.K, c->eps,
+                                    1.f, c->route_scale * l->rgs};
+                routed = vkc_ink2_router(ch->hq, ch->prm, ch->t_router[i], ch->nq, ch->lg, ch->dm.rid, ch->dm.rwt, &rp);
+            }
+            ch->dm.pre = routed;
+            ok = ok && (routed || (ink2c_norm(ch->hq, ch->prm, ch->o_post[i], ch->nq, n, D, c->eps) &&
+                                       vkc_matmul(ch->t_router[i], ch->nq, 0, ch->lg, 0, n)));
             if (dl) {   /* Inkling-2's routing and SiTU-GLU experts here (moe_ex's), and on */
                 VkcRoute rp = {.kind = 1, .b_off = (int)ch->o_rb[i], .has_bias = 1, .n_group = 1, .topk_group = 1, .norm = 1,
                                .temp = 1.f, .scale = c->route_scale * l->rgs, .norm_eps = 0.f};

@@ -99,6 +99,7 @@ typedef struct VkcDmoe_ {
     uint32_t *tabh;                /* their entries, as the tier gave them at `epoch` */
     unsigned epoch; int read, dirty, off;
     VkcBuf *tab, *rid, *rwt, *hid, *y;   /* the table, ids [L][cap][K] (down), weights, hidden rows, the routed sum */
+    int pre;   /* the next vkc_dmoe_layer's ids and weights are recorded already (vkc_ink2_router): no vkc_route */
     unsigned long long steps;      /* layer steps that ran so */
     /* big: the engine takes a step of more than VKC_DMOE_ROWS rows too (a prompt chunk),
      * its layers through vkc_moe_rows when their experts are block formats; cap the rows
@@ -786,6 +787,11 @@ static int vkc_dmoe_on(const VkcDmoe *d, int layer) {
  * has_bias says) and run the experts on x (n rows of D from 0) into d->y. rt gives the
  * router's kind, bias, groups, norm, temp, scale and eps; mp the activation (act, limit,
  * a, b), D and I; the rest is filled here. */
+/* vkc_dmoe_layer's route, unless the caller recorded it (d->pre) */
+static int vkc_dmoe_route(VkcDmoe *d, VkcBuf *lg, VkcBuf *bias, const VkcRoute *r) {
+    if (d->pre) { d->pre = 0; return 1; }
+    return vkc_route(lg, bias, d->rid, d->rwt, r);
+}
 static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias, VkcBuf *x,
                           const VkcRoute *rt, const VkcMoe *mp) {
     int i = layer - d->lo, io = i * d->cap * d->K;
@@ -804,7 +810,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
         uint64_t g = ++g_vkc_hyb_seq;
         VkcEw add = {VKC_EW_ADD, n * d->D, d->D, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
         m.E = d->E; m.floats = 0;
-        if (!vkc_route(lg, bias, d->rid, d->rwt, &r) || !vkc_copy(d->hxx, 0, x, 0, (size_t)n * d->D) || !vkc_hyb_start() ||
+        if (!vkc_dmoe_route(d, lg, bias, &r) || !vkc_copy(d->hxx, 0, x, 0, (size_t)n * d->D) || !vkc_hyb_start() ||
             !vkc_ev_signal(g)) return 0;
         VkcHybJob j = {d, i, n, g, m.act, m.limit, 1, vkc_serial() + 1};
         vkc_hyb_post(&j);
@@ -834,7 +840,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
             if (fo == -2) { const char *e = getenv("COLI_VK_DMOE_FLOATS"); fo = e && *e ? atoi(e) : -1; }
             if (fo >= 0) m.floats = fo;
         }
-        if (!vkc_route(lg, bias, d->rid, d->rwt, &r)) return 0;
+        if (!vkc_dmoe_route(d, lg, bias, &r)) return 0;
         /* the layer's host pool experts into stg: after the layer before is done reading it,
          * before this one's GEMMs read it (both by address, so the barriers are ours) */
         if (stg && !have && !(vkc_barrier() && vkc_fetch(d->fr, d->fro[i], d->frn[i], d->frmax[i], d->stg) && vkc_barrier())) return 0;
@@ -850,7 +856,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
          * the device's experts; frame C, after the host's: the CPU's sum added */
         uint64_t g = ++g_vkc_hyb_seq;
         VkcEw add = {VKC_EW_ADD, n * d->D, d->D, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
-        if (!vkc_route(lg, bias, d->rid, d->rwt, &r) || !vkc_copy(d->hxx, 0, x, 0, (size_t)n * d->D)) return 0;
+        if (!vkc_dmoe_route(d, lg, bias, &r) || !vkc_copy(d->hxx, 0, x, 0, (size_t)n * d->D)) return 0;
         if (!vkc_hyb_start()) return 0;
         if (d->ev) {
             /* in the frame: the device's event, its experts, the wait for the host's event, the sum */
@@ -874,7 +880,7 @@ static int vkc_dmoe_layer(VkcDmoe *d, int layer, int n, VkcBuf *lg, VkcBuf *bias
         d->steps++; d->hyb_steps++;
         return 1;
     }
-    if (!vkc_route(lg, bias, d->rid, d->rwt, &r) || !vkc_moe(x, d->rid, d->rwt, d->tab, d->hid, d->y, &m)) return 0;
+    if (!vkc_dmoe_route(d, lg, bias, &r) || !vkc_moe(x, d->rid, d->rwt, d->tab, d->hid, d->y, &m)) return 0;
     d->steps++;
     return 1;
 }

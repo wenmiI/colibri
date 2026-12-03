@@ -494,6 +494,12 @@ int  vkc_ink2_lgate(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, ColiVkTensor *
 /* the same in its two halves, z at z_off floats of z (several gates' z side by side run their halves side by side):
  * whether the gate takes them, z, then y */
 int  vkc_ink2_lgate_ok(ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D);
+/* Inkling-2's router for a decode step's n <= 8 rows in one dispatch (chain_ink2_router.comp): y = x's rows normalized
+ * (vkc_norm's flags 0, weight at prm's w_off, a multiple of 4; the scale to its last bit), lg = R y (R: E x D bf16, E <= 128), and vkc_route's kind 1
+ * on lg (bias at prm's b_off, has_bias 1, norm 1, temp, scale): ids at i_off, K a row; wt from 0. COLI_VK_ROUTER=0 off;
+ * 0 = not taken (vkc_norm, vkc_matmul and vkc_route instead) */
+typedef struct { int n, D, K, w_off, b_off, i_off; float eps, temp, scale; } VkcInk2Router;
+int  vkc_ink2_router(VkcBuf *x, VkcBuf *prm, ColiVkTensor *R, VkcBuf *y, VkcBuf *lg, VkcBuf *ids, VkcBuf *wt, const VkcInk2Router *p);
 int  vkc_ink2_lgate_z(VkcBuf *h, VkcBuf *msg, VkcBuf *z, size_t z_off, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D, float eps);
 int  vkc_ink2_lgate_y(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, size_t z_off, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D);
 int  vkc_relattn_t_ready(void);

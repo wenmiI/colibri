@@ -3704,6 +3704,42 @@ static void test_lgate(int n) {
     vkc_free(hb); vkc_free(mb); vkc_free(hn2); vkc_free(lz); vkc_free(lf); vkc_free(lg); vkc_free(y0); vkc_free(y1); vkc_free(z);
     coli_vk_tensor_free(tw); coli_vk_tensor_free(tf); coli_vk_tensor_free(tg); free(w); free(f); free(g); free(h); free(ms);
 }
+/* Inkling-2-Mini's router in one dispatch (vkc_ink2_router) against vkc_norm, vkc_matmul and vkc_route: the same experts,
+ * the weights and the normalized rows to rounding (a row's scale can differ in its last bit: on an RX 9060 XT the
+ * fused kernel's was the CPU's where chain_norm.comp's was not); twice in a frame (the count goes back to 0) */
+static void test_router(int n) {
+    const int D = 2304, E = 128, K = 8, io = 3 * K; const float eps = 1e-6f, scale = 2.5f;
+    uint16_t *w = malloc((size_t)E * D * 2);
+    for (size_t i = 0; i < (size_t)E * D; i++) w[i] = f2bf(frnd() * 0.05f);
+    ColiVkTensor *tr = NULL;
+    int ok = coli_vk_tensor_ensure(&tr, w, NULL, 11, D, E, 0);
+    float *x = fvec((size_t)n * D, 2.f), *pv = fvec((size_t)D + E, 1.f);
+    for (int e = 0; e < E; e++) pv[D + e] *= 0.01f;   /* the bias: small, as a trained router's */
+    VkcBuf *xb = up(x, (size_t)n * D), *pb = up(pv, (size_t)D + E), *y0 = vkc_buf((size_t)n * D * 4, VKC_DOWN),
+           *y1 = vkc_buf((size_t)n * D * 4, VKC_DOWN), *l0 = vkc_buf((size_t)n * E * 4, VKC_DEV), *l1 = vkc_buf((size_t)n * E * 4, VKC_DEV),
+           *i0 = vkc_buf((size_t)(io + n * K) * 4, VKC_DOWN), *i1 = vkc_buf((size_t)(io + n * K) * 4, VKC_DOWN),
+           *w0 = vkc_buf((size_t)n * K * 4, VKC_DOWN), *w1 = vkc_buf((size_t)n * K * 4, VKC_DOWN);
+    VkcNorm np = {n, D, 1, 0, D, D, 0, D, D, 0, 0, 0, eps, 1.f};
+    VkcRoute rp = {.S = n, .E = E, .K = K, .kind = 1, .l_off = 0, .l_row = E, .b_off = D, .has_bias = 1, .i_off = io, .i_row = K,
+                   .w_off = 0, .w_row = K, .n_group = 1, .topk_group = 1, .norm = 1, .temp = 1.f, .scale = scale, .norm_eps = 0.f};
+    VkcInk2Router fp = {n, D, K, 0, D, io, eps, 1.f, scale};
+    ok = ok && vkc_begin() && vkc_norm(xb, pb, y0, &np) && vkc_matmul(tr, y0, 0, l0, 0, n) && vkc_route(l0, pb, i0, w0, &rp) && vkc_submit(1);
+    int took = ok && vkc_begin() && vkc_ink2_router(xb, pb, tr, y1, l1, i1, w1, &fp) && vkc_ink2_router(xb, pb, tr, y1, l1, i1, w1, &fp);
+    ok = ok && vkc_submit(1);
+    CHECK(ok && took, "router %d rows: the fused router took the step", n);
+    if (ok && took) {
+        const int *a = (const int *)vkc_ptr(i0) + io, *b = (const int *)vkc_ptr(i1) + io;
+        const float *wa = vkc_ptr(w0), *wb = vkc_ptr(w1), *ya = vkc_ptr(y0), *yb = vkc_ptr(y1); double mx = 0, my = 0;
+        for (int k = 0; k < n * K; k++) { double d = fabs((double)wa[k] - wb[k]); if (d > mx) mx = d; }
+        for (int i = 0; i < n * D; i++) { double d = fabs((double)ya[i] - yb[i]) / (fabs(ya[i]) + 1e-30); if (d > my) my = d; }
+        CHECK(my <= 3e-7, "router %d rows: the normalized rows within %.3g of the norm's (its scale's last bit)", n, my);
+        CHECK(!memcmp(a, b, (size_t)n * K * 4), "router %d rows: the same experts", n);
+        CHECK(mx <= 1e-5, "router %d rows: weights within %.3g", n, mx);
+        printf("router %d rows: experts %d %d %d .., weights within %.3g, the rows %.3g\n", n, b[0], b[1], b[2], mx, my);
+    }
+    vkc_free(xb); vkc_free(pb); vkc_free(y0); vkc_free(y1); vkc_free(l0); vkc_free(l1); vkc_free(i0); vkc_free(i1); vkc_free(w0); vkc_free(w1);
+    coli_vk_tensor_free(tr); free(w); free(x); free(pv);
+}
 static void test_verify_rows(int fmt, int I, int O) {
     size_t rb = fmt == 1 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4 : (size_t)I * 2;
     uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 64 + 1) * sizeof(float));
@@ -5523,6 +5559,7 @@ int main(int argc, char **argv) {
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 200, 4, 12, 512, 256);
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 300, 8, 16, 576, 320);
         test_lgate(1); test_lgate(3);   /* Inkling-2-Mini's loop gate, fused */
+        test_router(1); test_router(4);   /* and its router */
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 1, 8, 16, 2304, 1152);   /* a decode step at Inkling-2-Mini's shape (chain_moe_nv) */
         /* mradermacher's Inkling-2-Mini IQ4_XS (and its uncensored one) at a decode step and a verify's rows (chain_moe_q4) */
         test_moe_rows(GQ_IQ4_XS, GQ_IQ4_NL, 1, 8, 16, 2304, 1152);

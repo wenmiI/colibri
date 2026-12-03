@@ -1333,10 +1333,10 @@ static VkcBind B(VkcBuf *b, int written) {
     if (b && b->d != g_kd) {   /* the other device's: the record that binds it fails */
         if (!KC.misuse) fprintf(stderr, "[VK] chain: a buffer of device %d bound on device %d\n", b->d, g_kd);
         KC.misuse = 1;
-        return (VkcBind){VK_NULL_HANDLE, 0, 0, written};
+        return (VkcBind){VK_NULL_HANDLE, 0, 0, written, 0, 0};
     }
     if (b) b->last_frame = KC.serial;
-    return (VkcBind){b ? b->buf : VK_NULL_HANDLE, 0, 0, written};
+    return (VkcBind){b ? b->buf : VK_NULL_HANDLE, 0, 0, written, 0, 0};
 }
 /* groups over x, spilling into y past the 65535 limit */
 static void grid(uint64_t groups, uint32_t *gx, uint32_t *gy) {
@@ -1807,7 +1807,7 @@ static VkPipeline bdg_pipe(int t, int rowWords) {
 static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
     VkBuffer tab = (VkBuffer)coli_vk_block_table_dev(g_kd);
     if (!KC.bd || !tab) return 0;
-    VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {tab, 0, 0, 0}, bspan((VkcBind){y->buf, yb, 0, 1}, yb / 4, (size_t)S * ti->O)};
+    VkcBind bd[4] = {{x->buf, xb, 0, 0, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0, 0, 0}, {tab, 0, 0, 0, 0, 0}, bspan((VkcBind){y->buf, yb, 0, 1, 0, 0}, yb / 4, (size_t)S * ti->O)};
     x->last_frame = y->last_frame = KC.serial;
     KC.kind = PK_GEMV;
     /* a prompt's rows: the tiled GEMM, each weight decoded once for 64 rows of x; not a
@@ -1867,8 +1867,8 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
                                    : (KC.gemm_rows > 0 && S >= KC.gemm_rows);
         if (take) { path = 0; while (path + 1 < KC.ngemm && S > KC.gemm_bn[path]) path++; }
     }
-    VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {(VkBuffer)ti->sbuf, 0, 0, 0},
-                     bspan((VkcBind){y->buf, yb, 0, 1}, yb / 4, (size_t)S * ti->O)};
+    VkcBind bd[4] = {{x->buf, xb, 0, 0, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0, 0, 0}, {(VkBuffer)ti->sbuf, 0, 0, 0, 0, 0},
+                     bspan((VkcBind){y->buf, yb, 0, 1, 0, 0}, yb / 4, (size_t)S * ti->O)};
     x->last_frame = y->last_frame = KC.serial;
     struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
     int ok;
@@ -2520,10 +2520,10 @@ int vkc_ew(VkcBuf *y, VkcBuf *a, VkcBuf *b, VkcBuf *c, VkcBuf *e, const VkcEw *p
     KC.kind = PK_EW;
     VkcBind bd[5] = {B(y, 1), B(a == y ? NULL : a, 0), B(b == y ? NULL : b, 0), B(c == y ? NULL : c, 0), B(e == y ? NULL : e, 0)};
     /* an input that is y itself reads through binding 0's alias: bind it there too */
-    if (a == y) bd[1] = (VkcBind){y->buf, 0, 0, 0};
-    if (b == y) bd[2] = (VkcBind){y->buf, 0, 0, 0};
-    if (c == y) bd[3] = (VkcBind){y->buf, 0, 0, 0};
-    if (e == y) bd[4] = (VkcBind){y->buf, 0, 0, 0};
+    if (a == y) bd[1] = (VkcBind){y->buf, 0, 0, 0, 0, 0};
+    if (b == y) bd[2] = (VkcBind){y->buf, 0, 0, 0, 0, 0};
+    if (c == y) bd[3] = (VkcBind){y->buf, 0, 0, 0, 0, 0};
+    if (e == y) bd[4] = (VkcBind){y->buf, 0, 0, 0, 0, 0};
     uint32_t gx, gy; grid(((uint64_t)p->n + 255) / 256, &gx, &gy);
     return record(KC.pipe[P_EW], bd, 5, p, sizeof *p, gx, gy, 1);
 }
@@ -2692,7 +2692,7 @@ int vkc_qsa(VkcBuf *src, VkcBuf *w, VkcBuf *pk, VkcBuf *cs, VkcBuf *sc, VkcBuf *
         VkcBind bd[4] = {B(src, 0), B(w, 0), B(pk, 1), B(cs, 0)};
         return record(KC.pipe[P_QSA], bd, 4, p, sizeof *p, (uint32_t)p->nb, 1, 1);
     }
-    VkcBind none = {VK_NULL_HANDLE, 0, 0, 0};
+    VkcBind none = {VK_NULL_HANDLE, 0, 0, 0, 0, 0};
     VkcBind scores[6] = {B(src, 0), none, B(pk, 0), none, B(sc, 1), none};
     VkcBind select[6] = {none, none, none, none, B(sc, 0), B(sel, 1)};
     int blocks = (p->pos_base + p->S) / p->R;   /* complete blocks in the last row */
@@ -2710,7 +2710,7 @@ int vkc_ple(VkcBuf *keys, VkcBuf *hyp, VkcBuf *val, VkcBuf *prm, VkcBuf *gated, 
         return record(KC.pipe[P_PLE], bd, 6, p, sizeof *p, (uint32_t)(p->S * p->C), 1, 1);
     }
     if ((p->CK - 1) * p->NG > 32) return 0;
-    VkcBind bd[8] = {{VK_NULL_HANDLE, 0, 0, 0}, B(hyp, 1), {VK_NULL_HANDLE, 0, 0, 0}, {VK_NULL_HANDLE, 0, 0, 0},
+    VkcBind bd[8] = {{VK_NULL_HANDLE, 0, 0, 0, 0, 0}, B(hyp, 1), {VK_NULL_HANDLE, 0, 0, 0, 0, 0}, {VK_NULL_HANDLE, 0, 0, 0, 0, 0},
                      B(gated, 0), B(normv, 0), B(conv, 0), B(ring, 1)};
     uint32_t gx, gy; grid(((uint64_t)p->C * p->H + 255) / 256, &gx, &gy);
     return record(KC.pipe[P_PLE], bd, 8, p, sizeof *p, gx, gy, 1);
@@ -2799,7 +2799,7 @@ int vkc_mla_hgemv(ColiVkTensor *t, VkcBuf *x, VkcBuf *y, VkcBuf *gate, const Vkc
     struct { int mode, fmt, I, rowWords, gs, S, H, n, hstride, hoff, x_off, x_row, x_seg, y_off, y_row, y_seg,
              g_off, g_row, has_gate; } pc = {p->trans, f, ti.I, ti.rowWords, ti.gs, p->S, p->H, p->n, p->hstride, p->hoff,
              p->x_off, p->x_row, p->x_seg, p->y_off, p->y_row, p->y_seg, p->g_off, p->g_row, gate && p->has_gate};
-    VkcBind bd[5] = {B(x, 0), {(VkBuffer)ti.wbuf, 0, 0, 0}, {(VkBuffer)ti.sbuf, 0, 0, 0}, B(y, 1), B(pc.has_gate ? gate : NULL, 0)};
+    VkcBind bd[5] = {B(x, 0), {(VkBuffer)ti.wbuf, 0, 0, 0, 0, 0}, {(VkBuffer)ti.sbuf, 0, 0, 0, 0, 0}, B(y, 1), B(pc.has_gate ? gate : NULL, 0)};
     if (p->trans) return record(KC.mpipe[PM_HGEMV], bd, 5, &pc, sizeof pc, (uint32_t)p->H, (uint32_t)p->S, 1);
     /* rows: a subgroup each, grid-stride (at least four subgroups a workgroup) */
     int64_t rows = (int64_t)p->H * p->n, wg = (rows + 7) / 8;
@@ -3108,7 +3108,7 @@ int vkc_prewarm(const VkcPrewarm *pw) {
     int ok = x && w && y && ids && rw && tab && hid && vkc_begin();
     VkBuffer bt = ok && pw->types ? (VkBuffer)coli_vk_block_table_dev(g_kd) : VK_NULL_HANDLE;
     if (ok && KC.bd && bt) {
-        VkcBind bd[4] = {{x->buf, 0, 0, 0}, {w->buf, 0, 0, 0}, {bt, 0, 0, 0}, {y->buf, 0, 0, 1}};
+        VkcBind bd[4] = {{x->buf, 0, 0, 0, 0, 0}, {w->buf, 0, 0, 0, 0, 0}, {bt, 0, 0, 0, 0, 0}, {y->buf, 0, 0, 1, 0, 0}};
         KC.kind = PK_GEMV;
         for (int t = 0; t < 64 && ok; t++) {
             if (!(pw->types >> t & 1)) continue;
@@ -3354,7 +3354,7 @@ int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBu
     /* gate and up, then down, each (pair, rpw outputs) a workgroup; then the rank-order sum.
      * Binding 6: the block formats' table (a GGUF's experts), a dummy without one. */
     VkBuffer tabbuf = p->blocks ? (VkBuffer)coli_vk_block_table_dev(g_kd) : VK_NULL_HANDLE;   /* made with the first block tensor */
-    VkcBind bt = tabbuf ? (VkcBind){tabbuf, 0, 0, 0} : B(NULL, 0);
+    VkcBind bt = tabbuf ? (VkcBind){tabbuf, 0, 0, 0, 0, 0} : B(NULL, 0);
     VkcBind bd[7] = {B(x, 0), B(ids, 0), B(w, 0), B(table, 0), B(hid, 1), B(NULL, 0), bt};
     uint32_t gx, gy;
     /* NVFP4 both passes: chain_moe_nv.comp's, the sum below as before */
@@ -3650,7 +3650,7 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     /* gate+up: the tokens' rows gathered by amap into the packed hidden rows */
     struct { int I, O; float limit; int ibase, kgat, rpw; int act; float a, b; } pg = {p->D, p->I, p->limit, 0, p->K, 0, p->act, p->a, p->b};
     size_t eb0 = (size_t)16 * E * 4;   /* the down pass's table */
-    VkcBind gb[5] = {B(wide ? r->x16 : x, 0), B(r->items, 0), {r->etab->buf, 0, eb0, 0}, B(r->hid, 1), B(r->amap, 0)};
+    VkcBind gb[5] = {B(wide ? r->x16 : x, 0), B(r->items, 0), {r->etab->buf, 0, eb0, 0, 0, 0}, B(r->hid, 1), B(r->amap, 0)};
     r->etab->last_frame = KC.serial;
     /* on the matrix units unless the caller keeps the floats (p->floats: the tier's host pool,
      * whose experts the GEMMs read over PCIe; there the floats' were faster) */
@@ -3663,7 +3663,7 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     }
     /* down: the packed hidden rows into the pairs' rows (amap) */
     struct { int I, O; float limit; int ibase, kgat, rpw; int act; float a, b; } pd = {p->I, p->D, 0.f, (int)imax, p->K, 0, p->act, p->a, p->b};
-    VkcBind db[5] = {B(r->hid, 0), B(r->items, 0), {r->etab->buf, eb0, eb0, 0}, B(r->yk, 1), B(r->amap, 0)};
+    VkcBind db[5] = {B(r->hid, 0), B(r->items, 0), {r->etab->buf, eb0, eb0, 0, 0, 0}, B(r->yk, 1), B(r->amap, 0)};
     ok = ok && record_indirect(pdn, db, 5, &pd, sizeof pd, r->aux, 16);
     if (tall) {
         pd.ibase = 3 * (int)imax;
@@ -4069,7 +4069,7 @@ int vkc_ink2_lgate_z(VkcBuf *h, VkcBuf *msg, VkcBuf *z, size_t z_off, ColiVkTens
     if (h->bytes < (size_t)n * D * 4 || msg->bytes < (size_t)n * D * 4 || z->bytes < (z_off + (size_t)n * r) * 4) return 0;
     KC.kind = PK_EW;
     struct { int mode, n, D, r, h_off, m_off, y_off; float eps; int z_off; } pc = {0, n, D, r, 0, 0, 0, eps, (int)z_off};
-    VkcBind a[7] = {B(h, 0), B(msg, 0), {(VkBuffer)tw.wbuf, 0, 0, 0}, {(VkBuffer)tf.wbuf, 0, 0, 0}, {(VkBuffer)tg.wbuf, 0, 0, 0},
+    VkcBind a[7] = {B(h, 0), B(msg, 0), {(VkBuffer)tw.wbuf, 0, 0, 0, 0, 0}, {(VkBuffer)tf.wbuf, 0, 0, 0, 0, 0}, {(VkBuffer)tg.wbuf, 0, 0, 0, 0, 0},
                     bspan(B(z, 1), z_off, (size_t)n * r), B(NULL, 0)};
     return record(g_lg_pipe, a, 7, &pc, sizeof pc, (uint32_t)(n * r), 1, 1);
 }
@@ -4080,13 +4080,42 @@ int vkc_ink2_lgate_y(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, size_t z_off,
     if (h->bytes < (size_t)n * D * 4 || msg->bytes < (size_t)n * D * 4 || y->bytes < (size_t)n * D * 4) return 0;
     KC.kind = PK_EW;
     struct { int mode, n, D, r, h_off, m_off, y_off; float eps; int z_off; } pc = {1, n, D, r, 0, 0, 0, 0.f, (int)z_off};
-    VkcBind b[7] = {B(h, 0), B(msg, 0), {(VkBuffer)tw.wbuf, 0, 0, 0}, {(VkBuffer)tf.wbuf, 0, 0, 0}, {(VkBuffer)tg.wbuf, 0, 0, 0},
+    VkcBind b[7] = {B(h, 0), B(msg, 0), {(VkBuffer)tw.wbuf, 0, 0, 0, 0, 0}, {(VkBuffer)tf.wbuf, 0, 0, 0, 0, 0}, {(VkBuffer)tg.wbuf, 0, 0, 0, 0, 0},
                     B(z, 0), bspan(B(y, 1), 0, (size_t)n * D)};
     return record(g_lg_pipe, b, 7, &pc, sizeof pc, (uint32_t)(n * ((D + 63) / 64)), 1, 1);
 }
 int vkc_ink2_lgate(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D,
                    float eps) {
     return vkc_ink2_lgate_ok(W, F, G, n, D) && vkc_ink2_lgate_z(h, msg, z, 0, W, F, G, n, D, eps) && vkc_ink2_lgate_y(h, msg, y, z, 0, W, F, G, n, D);
+}
+static VkShaderModule g_rt_mod; static VkPipeline g_rt_pipe; static int g_rt_tried;
+static VkcBuf *g_rt_cnt;   /* the rows' counts of workgroups done (chain_ink2_router.comp), 0 between dispatches */
+int vkc_ink2_router(VkcBuf *x, VkcBuf *prm, ColiVkTensor *R, VkcBuf *y, VkcBuf *lg, VkcBuf *ids, VkcBuf *wt, const VkcInk2Router *p) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_ROUTER"); on = !(e && *e == '0'); }
+    ColiVkTensorInfo t;
+    if (!on || (KC.core.coop_sg != 64 && KC.core.coop_sg != 32) || p->n < 1 || p->n > 8 || p->D < 256 || p->D > 4096 || p->D % 4 || p->K < 1 || p->K > 64 ||
+        p->w_off % 4 || !(p->temp > 0.f) || !vkc_tensor_info(R, &t) || t.fmt != 11 || t.I != p->D || t.rowWords != p->D / 2 || t.O < 4 || t.O > 128 ||
+        t.O % 4) return 0;
+    const int E = t.O, nb = E / 4;
+    if (x->bytes < (size_t)p->n * p->D * 4 || y->bytes < (size_t)p->n * p->D * 4 || lg->bytes < (size_t)p->n * E * 4 ||
+        ids->bytes < ((size_t)p->i_off + (size_t)p->n * p->K) * 4 || wt->bytes < (size_t)p->n * p->K * 4 || x == y) return 0;
+    if (!g_rt_tried) {
+        g_rt_tried = 1;
+        if ((g_rt_mod = load_module(KC.core.spv_path, "chain_ink2_router.spv"))) g_rt_pipe = make_pipe(g_rt_mod, NULL);
+    }
+    if (!g_rt_pipe) return 0;
+    if (!g_rt_cnt) {
+        if (!vkc_reserve(&g_rt_cnt, 64 * 4, VKC_DEV)) return 0;
+        if (!vkc_zero(g_rt_cnt, 0, 64)) { vkc_free(g_rt_cnt); g_rt_cnt = NULL; return 0; }
+    }
+    KC.kind = PK_ROUTE;
+    struct { int n, D, E, K, w_off, b_off, i_off, rw2, c_off; float eps, temp, scale; } pc =
+        {p->n, p->D, E, p->K, p->w_off, p->b_off, p->i_off, p->D / 4, 0, p->eps, p->temp, p->scale};
+    VkcBind bd[9] = {B(x, 0), B(prm, 0), {(VkBuffer)t.wbuf, 0, 0, 0, 0, 0}, bspan(B(y, 1), 0, (size_t)p->n * p->D),
+                     bspan(B(lg, 1), 0, (size_t)p->n * E), bspan(B(ids, 1), (size_t)p->i_off, (size_t)p->n * p->K),
+                     bspan(B(wt, 1), 0, (size_t)p->n * p->K), bspan(B(g_rt_cnt, 1), 0, (size_t)p->n), B(prm, 0)};
+    return record(g_rt_pipe, bd, 9, &pc, sizeof pc, (uint32_t)nb, (uint32_t)p->n, 1);
 }
 int vkc_ink2_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcInk2Mix *p) {
     VkPipeline pipe = kx_pipe(2);

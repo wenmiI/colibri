@@ -1,0 +1,140 @@
+#version 450
+// Inkling-2's MoE router for a decode step's rows in one dispatch (inkling2_chain.h, ink2c_router; vk_chain.c,
+// vkc_ink2_router), where it took three with two barriers between (chain_norm.comp, the router's matmul,
+// chain_route.comp: ~13 us and the barriers' drains a layer pass on an RX 9060 XT, the matmul alone 9 us of it):
+//   y = x w r, r = 1 / sqrt(mean(x^2) + eps)      chain_norm.comp's flags 0, its sum in its order (r can differ in
+//                                                 its last bit: the compilers' choice of the division's code)
+//   l = R y                                       R: E x D bf16 (the sum in another order than the matmul's)
+//   ids, wt                                       chain_route.comp's kind 1 on l: sigmoid scores, the bias picks, top K,
+//                                                 the weights over their sum, times scale (route_sg's steps, its bits)
+// A workgroup per nsg experts of a row (a subgroup an expert: R's row against the normalized row in shared memory, which
+// every workgroup of the row makes the same way); each writes its slice of y and its logits, and the row's last workgroup
+// to finish (an atomic count, which it puts back to 0) picks the row's experts on its first subgroup.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;   // 32 or 64 lanes a subgroup, E <= 128
+
+layout(std430, binding = 0) readonly buffer Xb { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer Pb { vec4 w4[]; };    // the norm's weight at w_off (a multiple of 4)
+layout(std430, binding = 2) readonly buffer Rb { uvec2 r2[]; };    // R's rows, four bf16s a load
+layout(std430, binding = 3) writeonly buffer Yb { vec4 y4[]; };
+layout(std430, binding = 4) coherent buffer Lb { float lg[]; };   // [rows][E], read back by the row's last workgroup
+layout(std430, binding = 5) writeonly buffer Ib { int ids[]; };
+layout(std430, binding = 6) writeonly buffer Wb { float wt[]; };
+layout(std430, binding = 7) coherent buffer Cb { uint cnt[]; };   // a row's workgroups done; 0 between dispatches
+layout(std430, binding = 8) readonly buffer Bb { float prm[]; };  // binding 1's buffer: the bias at b_off
+
+layout(push_constant) uniform P { int n, D, E, K, w_off, b_off, i_off, rw2, c_off; float eps, temp, scale; } p;
+
+const float NEG = -3.402823466e38;
+shared float xs[4096];   // the row, then normalized
+shared float red[256];
+shared bool last;
+
+float bf_lo(uint u) { return uintBitsToFloat(u << 16); }
+float bf_hi(uint u) { return uintBitsToFloat(u & 0xFFFF0000u); }
+
+// chain_route.comp's route_sg for kind 1 with has_bias 1 and norm 1 (E <= 4 SG, K <= SG), on the first subgroup
+void route(int s) {
+    const uint ln = gl_SubgroupInvocationID;
+    const int SG = int(gl_SubgroupSize);
+    const int lb = s * p.E;
+    float sc4[4], mine[4];
+    [[unroll]] for (int j = 0; j < 4; j++) {
+        const int e = int(ln) + SG * j;
+        precise float v = e < p.E ? lg[lb + e] / p.temp : 0.0;
+        sc4[j] = 1.0 / (1.0 + exp(-v));
+    }
+    [[unroll]] for (int j = 0; j < 4; j++) {
+        const int e = int(ln) + SG * j;
+        float v = sc4[j];
+        if (e < p.E) v += prm[p.b_off + e];
+        mine[j] = e < p.E && !isnan(v) ? v : NEG;
+    }
+    int myc = -1; float myw = 0.0, sum = 0.0;
+    for (int k = 0; k < p.K; k++) {
+        float bv = NEG; int be = 0x7fffffff;
+        [[unroll]] for (int j = 0; j < 4; j++) {
+            const int e = int(ln) + SG * j;
+            if (mine[j] > bv || (mine[j] == bv && mine[j] > NEG && e < be)) { bv = mine[j]; be = e; }
+        }
+        const float m = subgroupMax(bv);
+        const int me = subgroupMin(bv == m && m > NEG ? be : 0x7fffffff);
+        const int c = m > NEG && me != 0x7fffffff ? me : -1;
+        float own = NEG;
+        [[unroll]] for (int j = 0; j < 4; j++) if (c == int(ln) + SG * j) { mine[j] = NEG; own = sc4[j]; }
+        const float sv = subgroupMax(own);
+        const float wk = c >= 0 ? sv : 0.0;
+        sum += wk;
+        if (int(ln) == k) { myc = c; myw = wk; }
+    }
+    const float div = sum;
+    if (int(ln) < p.K) {
+        float v = myw;
+        if (div > 0.0) v = v / div;
+        ids[p.i_off + s * p.K + int(ln)] = myc;
+        wt[s * p.K + int(ln)] = v * p.scale;
+    }
+}
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x), sg = int(gl_SubgroupID), nsg = int(gl_NumSubgroups);
+    const int nb = int(gl_NumWorkGroups.x), b = int(gl_WorkGroupID.x), s = int(gl_WorkGroupID.y);
+    const int D = p.D;
+    // the norm, chain_norm.comp's quad path: a vec4 a thread, the elements t, t + 256, ... squared from shared memory in
+    // turn, the tree, the scale
+    const int xb = s * D, wb = p.w_off, D4 = D >> 2;
+    float acc = 0.0;
+    vec4 v4[4];
+    [[unroll]] for (int k = 0; k < 4; k++) {
+        int i = tid + 256 * k;
+        if (i < D4) {
+            vec4 a = x4[(xb >> 2) + i];
+            v4[k] = a;
+            xs[4 * i] = a.x; xs[4 * i + 1] = a.y; xs[4 * i + 2] = a.z; xs[4 * i + 3] = a.w;
+        }
+    }
+    barrier();
+    [[unroll]] for (int k = 0; k < 16; k++) { int i = tid + 256 * k; if (i < D) { float a = xs[i]; acc += a * a; } }
+    red[tid] = acc;
+    barrier();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (tid < off) red[tid] += red[tid + off];
+        barrier();
+    }
+    const float r = 1.0 / sqrt(red[0] / float(D) + p.eps);
+    // y's slice of this workgroup (vec4s), the whole row into shared memory (each thread its own elements: no barrier)
+    const int per = (D4 + nb - 1) / nb, y0 = b * per, y1 = min(D4, y0 + per);
+    [[unroll]] for (int k = 0; k < 4; k++) {
+        int i = tid + 256 * k;
+        if (i >= D4) break;
+        vec4 q = w4[(wb >> 2) + i];
+        vec4 v = v4[k] * q * r;
+        xs[4 * i] = v.x; xs[4 * i + 1] = v.y; xs[4 * i + 2] = v.z; xs[4 * i + 3] = v.w;
+        if (i >= y0 && i < y1) y4[(xb >> 2) + i] = v;
+    }
+    barrier();
+    // logit o = b nsg + sg: R's row against the row, a lane every subgroup-size-th load (E / 4 workgroups: with 32 lanes
+    // the second half only count)
+    const int o = b * nsg + sg;
+    if (o < p.E) {
+        float d = 0.0;
+        const int rb = o * p.rw2;
+        for (int k = int(gl_SubgroupInvocationID); k < p.rw2; k += int(gl_SubgroupSize)) {
+            const uvec2 u = r2[rb + k];
+            d += bf_lo(u.x) * xs[4 * k] + bf_hi(u.x) * xs[4 * k + 1] + bf_lo(u.y) * xs[4 * k + 2] + bf_hi(u.y) * xs[4 * k + 3];
+        }
+        d = subgroupAdd(d);
+        if (subgroupElect()) lg[s * p.E + o] = d;
+    }
+    // the row's last workgroup picks its experts: every logit written before the count, read after it
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0) last = atomicAdd(cnt[p.c_off + s], 1u) == uint(nb - 1);
+    barrier();
+    if (!last) return;
+    memoryBarrierBuffer();
+    if (sg == 0) route(s);
+    if (tid == 0) cnt[p.c_off + s] = 0u;
+}
