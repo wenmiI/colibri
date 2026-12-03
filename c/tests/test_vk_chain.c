@@ -3674,6 +3674,36 @@ static void bench_gemv(void) {
  * makes a verify reproduce plain decoding. chain_gemv.comp shares each weight load among
  * them; the formats it reads (int8, int4 per 64, f32, bf16, f16), a staged row, a row past
  * the staging (x from its buffer) and a matrix of few long rows (a row a workgroup). */
+/* Inkling-2-Mini's loop gate in two dispatches (vkc_ink2_lgate) against the five ops ink2c_loop_gate records otherwise */
+static void test_lgate(int n) {
+    const int D = 2304, r = 64; const float eps = 1e-6f;
+    uint16_t *w = malloc((size_t)r * 2 * D * 2), *f = malloc((size_t)D * r * 2), *g = malloc((size_t)D * r * 2);
+    for (size_t i = 0; i < (size_t)r * 2 * D; i++) w[i] = f2bf(frnd() * 0.05f);
+    for (size_t i = 0; i < (size_t)D * r; i++) { f[i] = f2bf(frnd() * 0.2f); g[i] = f2bf(frnd() * 0.2f); }
+    ColiVkTensor *tw = NULL, *tf = NULL, *tg = NULL;
+    int ok = coli_vk_tensor_ensure(&tw, w, NULL, 11, 2 * D, r, 0) && coli_vk_tensor_ensure(&tf, f, NULL, 11, r, D, 0) &&
+             coli_vk_tensor_ensure(&tg, g, NULL, 11, r, D, 0);
+    float *h = fvec((size_t)n * D, 2.f), *ms = fvec((size_t)n * D, 3.f);
+    VkcBuf *hb = up(h, (size_t)n * D), *mb = up(ms, (size_t)n * D), *hn2 = vkc_buf((size_t)n * 2 * D * 4, VKC_DEV),
+           *lz = vkc_buf((size_t)n * r * 4, VKC_DEV), *lf = vkc_buf((size_t)n * D * 4, VKC_DEV), *lg = vkc_buf((size_t)n * D * 4, VKC_DEV),
+           *y0 = vkc_buf((size_t)n * D * 4, VKC_DOWN), *y1 = vkc_buf((size_t)n * D * 4, VKC_DOWN), *z = vkc_buf((size_t)n * r * 4, VKC_DEV);
+    VkcNorm nh = {n, D, 1, 0, D, D, 0, 2 * D, D, 0, 0, VKC_NORM_NOW, eps, 1.f};
+    VkcNorm nm = {n, D, 1, 0, D, D, D, 2 * D, D, 0, 0, VKC_NORM_NOW, eps, 1.f};
+    VkcEw mix = {VKC_EW_LOOPGATE, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    ok = ok && vkc_begin() && vkc_norm(hb, hb, hn2, &nh) && vkc_norm(mb, hb, hn2, &nm) && vkc_matmul(tw, hn2, 0, lz, 0, n) &&
+         vkc_matmul(tf, lz, 0, lf, 0, n) && vkc_matmul(tg, lz, 0, lg, 0, n) && vkc_ew(y0, lf, lg, hb, mb, &mix) && vkc_submit(1);
+    int took = ok && vkc_begin() && vkc_ink2_lgate(hb, mb, y1, z, tw, tf, tg, n, D, eps);
+    ok = ok && vkc_submit(1);
+    CHECK(ok && took, "lgate %d rows: the fused gate took the step", n);
+    if (ok && took) {
+        const float *a = vkc_ptr(y0), *b = vkc_ptr(y1); double mx = 0, ref = 0;
+        for (size_t i = 0; i < (size_t)n * D; i++) { double d = fabs((double)a[i] - b[i]); if (d > mx) mx = d; if (fabs(a[i]) > ref) ref = fabs(a[i]); }
+        CHECK(mx <= 1e-4 * (ref > 1 ? ref : 1), "lgate %d rows: max |diff| %.3g of %.3g against the five ops", n, mx, ref);
+        printf("lgate %d rows: max |diff| %.3g of %.3g against the five ops\n", n, mx, ref);
+    }
+    vkc_free(hb); vkc_free(mb); vkc_free(hn2); vkc_free(lz); vkc_free(lf); vkc_free(lg); vkc_free(y0); vkc_free(y1); vkc_free(z);
+    coli_vk_tensor_free(tw); coli_vk_tensor_free(tf); coli_vk_tensor_free(tg); free(w); free(f); free(g); free(h); free(ms);
+}
 static void test_verify_rows(int fmt, int I, int O) {
     size_t rb = fmt == 1 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4 : (size_t)I * 2;
     uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 64 + 1) * sizeof(float));
@@ -5492,6 +5522,7 @@ int main(int argc, char **argv) {
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 40, 4, 12, 512, 256);
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 200, 4, 12, 512, 256);
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 300, 8, 16, 576, 320);
+        test_lgate(1); test_lgate(3);   /* Inkling-2-Mini's loop gate, fused */
         test_moe_rows(GQ_NVFP4, GQ_NVFP4, 1, 8, 16, 2304, 1152);   /* a decode step at Inkling-2-Mini's shape (chain_moe_nv) */
         /* mradermacher's Inkling-2-Mini IQ4_XS (and its uncensored one) at a decode step and a verify's rows (chain_moe_q4) */
         test_moe_rows(GQ_IQ4_XS, GQ_IQ4_NL, 1, 8, 16, 2304, 1152);

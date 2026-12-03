@@ -1,0 +1,75 @@
+#version 450
+// Inkling-2-Mini's loop gate for a decode step's rows (inkling2_chain.h, ink2c_loop_gate; vk_chain.c, vkc_ink2_lgate):
+//   z = W [unorm(h); unorm(msg)]          (W: r x 2D bf16; unorm: x / sqrt(mean(x^2) + eps), as chain_norm.comp's NOW)
+//   y = (1 - tanh(F z)) h + tanh(G z) msg (F, G: D x r bf16; chain_ew.comp's LOOPGATE)
+// in two dispatches where it took five with four barriers between (two norms, W, F and G, the mix): 20 us a gate of
+// the ~100 a token on an RX 9060 XT, most of it the barriers' drains. mode 0: a workgroup an output of a row, its
+// two dot products and the two rows' sums of squares in one pass (the norm's scale applied to the dots after);
+// mode 1: a thread an output dimension of a row, z in shared memory, F's and G's rows its own (r bf16s each, in
+// uvec4s), y written where h is read (y may be h).
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const int SG = 64;   // the subgroup size the pipeline asks (make_coop_pipe)
+
+layout(std430, binding = 0) readonly buffer Hb { float h[]; };
+layout(std430, binding = 1) readonly buffer Mb { float msg[]; };
+layout(std430, binding = 2) readonly buffer Wb { uint w[]; };    // W's rows, bf16 pairs
+layout(std430, binding = 3) readonly buffer Fb { uvec4 f4[]; };  // F's rows, 8 bf16s a uvec4
+layout(std430, binding = 4) readonly buffer Gb { uvec4 g4[]; };  // G's
+layout(std430, binding = 5) buffer Zb { float z[]; };            // [rows][r]
+layout(std430, binding = 6) buffer Yb { float y[]; };
+
+layout(push_constant) uniform P { int mode, n, D, r, h_off, m_off, y_off; float eps; } p;
+
+shared float sv[2 * 2304 + 4];   // mode 0: the normalized [h; msg] (D at most 2304); mode 1: z
+shared float red[4][8];
+
+float bf_lo(uint u) { return uintBitsToFloat(u << 16); }
+float bf_hi(uint u) { return uintBitsToFloat(u & 0xFFFF0000u); }
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, lane = gl_SubgroupInvocationID, sgi = gl_SubgroupID, nsg = gl_NumSubgroups;
+    const int D = p.D, r = p.r;
+    if (p.mode == 0) {
+        // workgroup (s, o): z[s][o] in one pass over W's row and the two rows, their sums of squares with it:
+        // z = rh (W_h . h) + rm (W_m . msg), the row's words 0..D/2-1 against h, D/2..D-1 against msg
+        const int s = int(gl_WorkGroupID.x) / r, o = int(gl_WorkGroupID.x) - s * r;
+        if (s >= p.n) return;   // uniform
+        const int hb = p.h_off + s * D, mb = p.m_off + s * D, H2 = D / 2;
+        float sh = 0.0, sm = 0.0, dh = 0.0, dm = 0.0;
+        for (int k = int(tid); k < D; k += 256) {
+            const uint u = w[o * D + k];
+            if (k < H2) { const vec2 v = vec2(h[hb + 2 * k], h[hb + 2 * k + 1]); sh += dot(v, v); dh += bf_lo(u) * v.x + bf_hi(u) * v.y; }
+            else { const int j = 2 * (k - H2); const vec2 v = vec2(msg[mb + j], msg[mb + j + 1]); sm += dot(v, v); dm += bf_lo(u) * v.x + bf_hi(u) * v.y; }
+        }
+        sh = subgroupAdd(sh); sm = subgroupAdd(sm); dh = subgroupAdd(dh); dm = subgroupAdd(dm);
+        if (lane == 0u) { red[0][sgi] = sh; red[1][sgi] = sm; red[2][sgi] = dh; red[3][sgi] = dm; }
+        barrier();
+        if (tid == 0u) {
+            float th = 0.0, tm = 0.0, ph = 0.0, pm = 0.0;
+            for (uint q = 0u; q < nsg; q++) { th += red[0][q]; tm += red[1][q]; ph += red[2][q]; pm += red[3][q]; }
+            z[s * r + o] = ph / sqrt(th / float(D) + p.eps) + pm / sqrt(tm / float(D) + p.eps);
+        }
+    } else {
+        // a thread an output dimension: F's and G's rows (r bf16s, r / 8 uvec4s each) against z in shared memory
+        const int nb = (D + 255) / 256, s = int(gl_WorkGroupID.x) / nb, b = int(gl_WorkGroupID.x) - s * nb;
+        if (s >= p.n) return;
+        for (int k = int(tid); k < r; k += 256) sv[k] = z[s * r + k];
+        barrier();
+        const int o = 256 * b + int(tid);
+        if (o >= D) return;
+        const int R4 = r / 8;
+        float af = 0.0, ag = 0.0;
+        for (int k = 0; k < R4; k++) {
+            const uvec4 uf = f4[o * R4 + k], ug = g4[o * R4 + k];
+            [[unroll]] for (int e = 0; e < 4; e++) {
+                const float z0 = sv[8 * k + 2 * e], z1 = sv[8 * k + 2 * e + 1];
+                af += bf_lo(uf[e]) * z0 + bf_hi(uf[e]) * z1;
+                ag += bf_lo(ug[e]) * z0 + bf_hi(ug[e]) * z1;
+            }
+        }
+        const float hv = h[p.h_off + s * D + o], mv = msg[p.m_off + s * D + o];
+        y[p.y_off + s * D + o] = (1.0 - tanh(af)) * hv + tanh(ag) * mv;
+    }
+}

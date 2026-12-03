@@ -103,6 +103,7 @@ typedef struct {
     VkQueryPool gq; int gq_set;       /* the frame's start and end on the device, for the frame governor (frame_gov) */
     int nops, nattn, ncopy; double copy_mb;   /* the ops recorded in it, of them attention; its copies (the governor's line) */
     uint32_t shape[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF=2: a matmul's (fmt, O, I) slot in prof_sh, else 0 */
+    unsigned long long tbar[VKC_PROF_Q];   /* TEMP OPTRACE: barriers recorded before the op */
 } VkcFrame;
 
 typedef struct {
@@ -977,6 +978,13 @@ static int frame_wait(VkcFrame *f) {
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
             for (int i = 1; i < f->nq; i++) {
                 uint64_t d = (ts[i] - ts[i - 1]) & (KC.ts_mask == 0xffffffffu ? ~0ull : (uint64_t)KC.ts_mask);
+                { static long fr = -1, lastf = -1; static int on = -1; if (on < 0) on = getenv("OPTRACE") ? atoi(getenv("OPTRACE")) : 0;   /* TEMP OPTRACE */
+                  if (on && i == 1) fr++;
+                  if (on && fr >= on && fr < on + 12) {
+                      if (fr != lastf) { fprintf(stderr, "[optrace] frame %ld\n", fr); lastf = fr; }
+                      uint64_t key = f->shape[i] ? KC.prof_key[f->shape[i] - 1] : 0;
+                      fprintf(stderr, "[optrace] %s%-12s %7.1f us %s%llx\n", f->tbar[i] > f->tbar[i - 1] ? "| " : "  ", pk_name[f->kind[i]],
+                              (double)d * KC.ts_period / 1e3, key ? "shape " : "", (unsigned long long)key); } }
                 KC.prof_ms[f->kind[i]] += (double)d * KC.ts_period / 1e6; KC.prof_n[f->kind[i]]++;
                 if (f->shape[i]) { KC.prof_sh_ms[f->shape[i] - 1] += (double)d * KC.ts_period / 1e6; KC.prof_sh_n[f->shape[i] - 1]++; }
             }
@@ -997,6 +1005,7 @@ static void prof_mark(VkcFrame *f, int kind) {
         if (k < 64) slot = (uint32_t)k + 1;
     }
     f->shape[f->nq] = slot;
+    f->tbar[f->nq] = KC.st.barriers;   /* TEMP OPTRACE */
     f->kind[f->nq++] = (unsigned char)kind;
 }
 int vkc_finish(void) {
@@ -4008,6 +4017,35 @@ static void kx_shutdown(void) {
 int vkc_sconv_ready(void) { return kx_pipe(0) != VK_NULL_HANDLE; }
 int vkc_relattn_ready(void) { return kx_pipe(1) != VK_NULL_HANDLE; }
 int vkc_ink2_ready(void) { return kx_pipe(2) != VK_NULL_HANDLE; }
+/* Inkling-2-Mini's loop gate for a decode step's rows in two dispatches (chain_ink2_lgate.comp) where ink2c_loop_gate
+ * took five; 0 = not taken (shapes or formats it does not take: the five instead) */
+static VkShaderModule g_lg_mod; static VkPipeline g_lg_pipe; static int g_lg_tried;
+int vkc_ink2_lgate(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D,
+                   float eps) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_LGATE"); on = !(e && *e == '0'); }
+    ColiVkTensorInfo tw, tf, tg;
+    if (!on || n < 1 || n > 8 || D < 1 || D > 2304 || KC.core.coop_sg != 64 || !h || !msg || !y || !z ||
+        !vkc_tensor_info(W, &tw) || !vkc_tensor_info(F, &tf) || !vkc_tensor_info(G, &tg)) return 0;
+    const int r = tw.O;
+    if (tw.fmt != 11 || tf.fmt != 11 || tg.fmt != 11 || r < 8 || r > 256 || r % 8 || D % 2 || tw.I != 2 * D || tw.rowWords != D ||
+        tf.O != D || tg.O != D || tf.I != r || tg.I != r || tf.rowWords != r / 2 || tg.rowWords != r / 2) return 0;
+    const size_t rows = (size_t)n * D * 4;
+    if (h->bytes < rows || msg->bytes < rows || y->bytes < rows || z->bytes < (size_t)n * r * 4) return 0;
+    if (!g_lg_tried) {
+        g_lg_tried = 1;
+        if ((g_lg_mod = load_module(KC.core.spv_path, "chain_ink2_lgate.spv"))) { int32_t sv[1] = {64}; g_lg_pipe = make_coop_pipe(g_lg_mod, sv, 1); }
+    }
+    if (!g_lg_pipe) return 0;
+    KC.kind = PK_EW;
+    struct { int mode, n, D, r, h_off, m_off, y_off; float eps; } pc = {0, n, D, r, 0, 0, 0, eps};
+    VkcBind w0 = {(VkBuffer)tw.wbuf, 0, 0, 0}, w1 = {(VkBuffer)tf.wbuf, 0, 0, 0}, w2 = {(VkBuffer)tg.wbuf, 0, 0, 0};
+    VkcBind a[7] = {B(h, 0), B(msg, 0), w0, w1, w2, B(z, 1), B(y, 0)};
+    if (!record(g_lg_pipe, a, 7, &pc, sizeof pc, (uint32_t)(n * r), 1, 1)) return 0;
+    pc.mode = 1;
+    VkcBind b[7] = {B(h, 0), B(msg, 0), w0, w1, w2, B(z, 0), B(y, 1)};
+    return record(g_lg_pipe, b, 7, &pc, sizeof pc, (uint32_t)(n * ((D + 255) / 256)), 1, 1);
+}
 int vkc_ink2_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcInk2Mix *p) {
     VkPipeline pipe = kx_pipe(2);
     KC.kind = PK_ARES;

@@ -1174,6 +1174,8 @@ static int ink2c_loop_gate(Ink2Chain *ch, Model *m, int i, int g, VkcBuf *h, Vkc
     VkcNorm nh = {n, D, 1, 0, D, D, 0, 2 * D, D, 0, 0, VKC_NORM_NOW, c->eps, 1.f};
     VkcNorm nm = {n, D, 1, 0, D, D, D, 2 * D, D, 0, 0, VKC_NORM_NOW, c->eps, 1.f};
     VkcEw mix = {VKC_EW_LOOPGATE, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+    /* a decode step's rows: the norms into W's product and F's and G's into the mix, two dispatches (vkc_ink2_lgate) */
+    if (n <= 8 && vkc_ink2_lgate(h, ch->msg[g], y, ch->lz, t[0], t[1], t[2], n, D, c->eps)) return 1;
     return vkc_norm(h, ch->prm, ch->hn2, &nh) && vkc_norm(ch->msg[g], ch->prm, ch->hn2, &nm) &&
            vkc_matmul(t[0], ch->hn2, 0, ch->lz, 0, n) && vkc_matmul(t[1], ch->lz, 0, ch->lf, 0, n) &&
            vkc_matmul(t[2], ch->lz, 0, ch->lgv, 0, n) && vkc_ew(y, ch->lf, ch->lgv, h, ch->msg[g], &mix);

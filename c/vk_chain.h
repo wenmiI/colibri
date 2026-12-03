@@ -484,6 +484,11 @@ int  vkc_relattn_t(int on);
 int  vkc_moe_nv(int on);
 /* COLI_VK_MOE_Q4 (on): a decode step's IQ4_XS gate/up experts with IQ4_NL, Q5_1 or IQ4_XS down on chain_moe_q4.comp */
 int  vkc_moe_q4(int on);
+/* Inkling-2-Mini's loop gate for up to 8 rows in two dispatches (chain_ink2_lgate.comp): z = W [unorm(h); unorm(msg)],
+ * y = (1 - tanh(F z)) h + tanh(G z) msg; W r x 2D, F and G D x r, bf16 (fmt 11); y may be h. 0 = not taken: the
+ * caller's own ops. COLI_VK_LGATE=0: never. */
+int  vkc_ink2_lgate(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D,
+                    float eps);
 int  vkc_relattn_t_ready(void);
 /* The attention split at a position (the K/V past the device's mirror, inkling2_chain.h): with tmin > 0 the next
  * vkc_relattn calls read only positions tmin.. of the ring (chain_relattn_coop5.comp; others decline, so a split step
