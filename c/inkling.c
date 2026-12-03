@@ -3795,6 +3795,7 @@ static void inkling_layers_forward_range(Model *m, float *x, int S, int pos0,
 static int64_t ink_cs_cells(Cfg *c, int bank, int layer);
 #endif
 #ifdef COLI_VULKAN
+static int ink_parked_len(void);   /* the positions of a conversation park.h keeps aside (0: none) */
 #include "inkling_chain.h"   /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #include "inkling2_chain.h"  /* the same for Inkling-2 */
 #endif
@@ -4688,6 +4689,9 @@ static int ink_prompt_poll(ColiPromptBreak *b) {
  * conversation's further rows wait untouched. The host's state stays canonical: the chain
  * uploads the rows that came back, and the states. */
 static ColiPark g_ink_park;
+#ifdef COLI_VULKAN
+static int ink_parked_len(void) { return g_ink_park.on ? g_ink_park.len : 0; }
+#endif
 static ColiParkPart *ink_park_parts(Model *m, int *n_out) {
     Cfg *c = &m->c; int n = 0;
     ColiParkPart *p = malloc(sizeof *p * ((size_t)c->n_state * 6));

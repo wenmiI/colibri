@@ -588,15 +588,19 @@ static size_t ink2c_part_bytes(const Ink2Chain *ch, const Cfg *c, int dt, int co
 /* The K/V mirrors for a forward that reaches position need: a sliding layer's ring of its window, a global layer's
  * first ch->dt positions (COLI_INK2_KV_START at first, doubled to reach need, back to need after a long conversation),
  * position t at row t % cap; the host's own rows at t % its ring (kv_ring_rows at m->max_t). With COLI_INK2_KV_START=0
- * the host's layout, made again when the host's cache is (as before). */
-static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
+ * the host's layout, made again when the host's cache is (as before). read: the positions the host holds before the
+ * forward (a growth past the old mirror's sends up those it could not hold). */
+static int ink2c_mirror(Ink2Chain *ch, Model *m, int need, int read) {
     Cfg *c = &m->c;
     const int t0 = ink2c_kv_start();
     if (need < 1) need = 1;
     /* int4 mirrors stop at COLI_INK2_KV_DEVICE positions, a ring of the newest from there (the cold store the rest) */
     const int kd = ink2c_kv_device(c), dmax = kd > 0 && ch->kvh_set && ch->kvh == 3 ? (kd < 4096 ? 4096 : kd) : 0;
+    /* no shrink under a parked conversation: it comes back at its length, and the growth back would send up every row
+     * past the shrink's cap again (a title request between two turns of a 200K-token conversation: ~10 s) */
+    const int parked = ink_parked_len(), keep = need > parked ? need : parked;
     if (t0 <= 0 ? ch->max_t == m->max_t && ch->hostK == m->K
-                : (ch->dt >= need || (dmax && ch->dt >= dmax)) && !(ch->dt > t0 && ch->dt > 2 * need)) return 1;
+                : (ch->dt >= need || (dmax && ch->dt >= dmax)) && !(ch->dt > t0 && ch->dt > 2 * keep)) return 1;
     if (!ch->kvh_set) {   /* int8 mirrors where asked (COLI_VK_KV8, every head dim a multiple of 4), else float16
                            * where the device takes them (every head dim even): kvh 2, 1, or 0 for float32 */
         int even = 1, four = 1, t32 = 1;
@@ -685,6 +689,16 @@ static int ink2c_mirror(Ink2Chain *ch, Model *m, int need) {
             /* the rows past keep the host's again (a shrink: positions past the new cap no step reads) */
             if (ch->dhi[i] > cap) ch->dhi[i] = cap;
             if (ch->dlo[i] >= ch->dhi[i]) ch->dlo[i] = ch->dhi[i] = 0;
+            /* a growth to positions the old mirror never held that the host does: a conversation a shrink left
+             * behind (a short request between its turns took the device, park.h) back at a longer one. Their rows go
+             * up at the next forward; without them its attention read the shrink's leftovers past the old cap
+             * (2026-12-03: a 36,820-token conversation after a title request forgot its last 4,052 positions) */
+            const int hi = read < cap ? read : cap;
+            if (cap > co && hi > co) {
+                if (ch->dlo[i] >= ch->dhi[i]) ch->dlo[i] = co;
+                else if (ch->dlo[i] > co) ch->dlo[i] = co;
+                if (ch->dhi[i] < hi) ch->dhi[i] = hi;
+            }
             continue;
         }
         ch->kc[i] = nk; ch->vc[i] = nv; ch->cap[i] = cap;
@@ -1281,7 +1295,7 @@ static int ink2c_forward_in(Model *m, float *xh, int S, int pos_base, int want_x
     if (!ch || ch->failed) return 0;
     Cfg *c = &m->c; int D = c->hidden, L = c->n_layers, E = c->n_experts, blkn = c->res_block > 0 ? c->res_block : 1;
     if (S <= VKC_DMOE_ROWS) ink2c_lend(ch, m);   /* a decode step: a prompt's buffers to the tier until the next */
-    int mirror_ok = ink2c_mirror(ch, m, pos_base + S);
+    int mirror_ok = ink2c_mirror(ch, m, pos_base + S, pos_base);
     for (int i = 0; i < ch->NS; i++) if (ch->cold_hi[i] > pos_base) ch->cold_hi[i] = pos_base;   /* this forward writes them again */
     int CH = mirror_ok ? ink2c_chunk_rows(ch, m) : 1, rows = S < CH ? S : CH;
     if (!mirror_ok || pos_base + S > m->max_t || !ink2c_scratch(ch, m, rows) ||
