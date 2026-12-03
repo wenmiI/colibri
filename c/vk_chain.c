@@ -103,7 +103,6 @@ typedef struct {
     VkQueryPool gq; int gq_set;       /* the frame's start and end on the device, for the frame governor (frame_gov) */
     int nops, nattn, ncopy; double copy_mb;   /* the ops recorded in it, of them attention; its copies (the governor's line) */
     uint32_t shape[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF=2: a matmul's (fmt, O, I) slot in prof_sh, else 0 */
-    unsigned long long tbar[VKC_PROF_Q];   /* TEMP OPTRACE: barriers recorded before the op */
 } VkcFrame;
 
 typedef struct {
@@ -189,6 +188,7 @@ typedef struct {
     VkPipeline bound;
     /* hazard tracking since the last barrier */
     VkBuffer wr[VKC_TRACK], rd[VKC_TRACK]; int nwr, nrd;
+    VkDeviceSize wlo[VKC_TRACK], whi[VKC_TRACK];   /* the writes' bytes (hazard_x); the reads are whole buffers */
     VkcStats st;
     int prof, kind; float ts_period; uint32_t ts_mask;
     double prof_ms[PK_N]; unsigned long long prof_n[PK_N];
@@ -978,13 +978,6 @@ static int frame_wait(VkcFrame *f) {
                                   VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
             for (int i = 1; i < f->nq; i++) {
                 uint64_t d = (ts[i] - ts[i - 1]) & (KC.ts_mask == 0xffffffffu ? ~0ull : (uint64_t)KC.ts_mask);
-                { static long fr = -1, lastf = -1; static int on = -1; if (on < 0) on = getenv("OPTRACE") ? atoi(getenv("OPTRACE")) : 0;   /* TEMP OPTRACE */
-                  if (on && i == 1) fr++;
-                  if (on && fr >= on && fr < on + 12) {
-                      if (fr != lastf) { fprintf(stderr, "[optrace] frame %ld\n", fr); lastf = fr; }
-                      uint64_t key = f->shape[i] ? KC.prof_key[f->shape[i] - 1] : 0;
-                      fprintf(stderr, "[optrace] %s%-12s %7.1f us %s%llx\n", f->tbar[i] > f->tbar[i - 1] ? "| " : "  ", pk_name[f->kind[i]],
-                              (double)d * KC.ts_period / 1e3, key ? "shape " : "", (unsigned long long)key); } }
                 KC.prof_ms[f->kind[i]] += (double)d * KC.ts_period / 1e6; KC.prof_n[f->kind[i]]++;
                 if (f->shape[i]) { KC.prof_sh_ms[f->shape[i] - 1] += (double)d * KC.ts_period / 1e6; KC.prof_sh_n[f->shape[i] - 1]++; }
             }
@@ -1005,7 +998,6 @@ static void prof_mark(VkcFrame *f, int kind) {
         if (k < 64) slot = (uint32_t)k + 1;
     }
     f->shape[f->nq] = slot;
-    f->tbar[f->nq] = KC.st.barriers;   /* TEMP OPTRACE */
     f->kind[f->nq++] = (unsigned char)kind;
 }
 int vkc_finish(void) {
@@ -1247,19 +1239,28 @@ int vkc_layer_recorded(int *layers) {
 static VkcFrame *open_frame(void) { return KC.cur >= 0 ? &KC.fr[KC.cur] : NULL; }
 
 static int in_set(const VkBuffer *s, int n, VkBuffer b) { for (int i = 0; i < n; i++) if (s[i] == b) return 1; return 0; }
-/* a barrier before an op reading rd[] and writing wr[] when it conflicts with the ops
- * recorded since the last one */
-static void hazard(VkcFrame *f, const VkBuffer *rd, int nr, const VkBuffer *wr, int nw) {
+/* whether bytes [lo, hi) of b meet one of the writes recorded since the last barrier */
+static int in_writes(VkBuffer b, VkDeviceSize lo, VkDeviceSize hi) {
+    for (int i = 0; i < KC.nwr; i++) if (KC.wr[i] == b && lo < KC.whi[i] && KC.wlo[i] < hi) return 1;
+    return 0;
+}
+/* a barrier before an op reading rd[] and writing wr[] when it conflicts with the ops recorded since the last one. A
+ * read is all of its buffer; a write is its bytes [wlo, whi) where the op says them (NULL: all of the buffer), so two
+ * writes to disjoint parts of one buffer run side by side: Inkling-2's K and V rows share kvs, and its K projection,
+ * convolution and clip each waited for V's (or V's for K's) on a layer's critical path, ~20 us a layer pass */
+static void hazard_x(VkcFrame *f, const VkBuffer *rd, int nr, const VkBuffer *wr, const VkDeviceSize *wlo, const VkDeviceSize *whi, int nw) {
+    const VkDeviceSize ALL = ~(VkDeviceSize)0;
     int need = 0;
-    for (int i = 0; i < nr && !need; i++) need = in_set(KC.wr, KC.nwr, rd[i]);
-    for (int i = 0; i < nw && !need; i++) need = in_set(KC.wr, KC.nwr, wr[i]) || in_set(KC.rd, KC.nrd, wr[i]);
+    for (int i = 0; i < nr && !need; i++) need = in_writes(rd[i], 0, ALL);
+    for (int i = 0; i < nw && !need; i++) need = in_writes(wr[i], wlo ? wlo[i] : 0, whi ? whi[i] : ALL) || in_set(KC.rd, KC.nrd, wr[i]);
     if (need || KC.nwr + nw > VKC_TRACK || KC.nrd + nr > VKC_TRACK) {
         barrier_now(f->cmd, ALL_STAGES, ALL_RW);
         track_reset();
     }
     for (int i = 0; i < nr; i++) if (!in_set(KC.rd, KC.nrd, rd[i])) KC.rd[KC.nrd++] = rd[i];
-    for (int i = 0; i < nw; i++) if (!in_set(KC.wr, KC.nwr, wr[i])) KC.wr[KC.nwr++] = wr[i];
+    for (int i = 0; i < nw; i++) { KC.wr[KC.nwr] = wr[i]; KC.wlo[KC.nwr] = wlo ? wlo[i] : 0; KC.whi[KC.nwr++] = whi ? whi[i] : ALL; }
 }
+static void hazard(VkcFrame *f, const VkBuffer *rd, int nr, const VkBuffer *wr, int nw) { hazard_x(f, rd, nr, wr, NULL, NULL, nw); }
 
 static VkDescriptorSet alloc_set(VkcFrame *f) {
     for (;;) {
@@ -1283,7 +1284,19 @@ static VkDescriptorSet alloc_set(VkcFrame *f) {
 }
 
 /* One dispatch. bufs[i] NULL: the dummy; offs/ranges in bytes (range 0 = to the end). */
-typedef struct { VkBuffer buf; VkDeviceSize off, range; int written; } VkcBind;
+/* hlo, hhi: a written binding's bytes for the barriers (hazard_x), hhi 0 = all of buf; the descriptor's own range stays
+ * (off, range) */
+typedef struct { VkBuffer buf; VkDeviceSize off, range; int written; VkDeviceSize hlo, hhi; } VkcBind;
+/* a written binding's bytes: n floats from float `off` (hazard_x) */
+static VkcBind bspan(VkcBind b, size_t off, size_t n) { b.hlo = (VkDeviceSize)off * 4; b.hhi = (VkDeviceSize)(off + n) * 4; return b; }
+/* the floats nseg segments of len floats touch, segment g at off + (g / per) * row + (g % per) * seg: from off, how many */
+static size_t seg_span(int nseg, int per, int row, int seg, int len) {
+    if (nseg < 1 || per < 1 || row < 0 || seg < 0 || len < 1) return 0;
+    const int g = nseg - 1;
+    size_t hi = (size_t)(g / per) * row + (size_t)(g % per) * seg;
+    if (nseg >= per) { size_t full = (size_t)(nseg / per - 1) * row + (size_t)(per - 1) * seg; if (full > hi) hi = full; }
+    return hi + (size_t)len;
+}
 static int record(VkPipeline pipe, const VkcBind *bd, int n, const void *pc, size_t pcb,
                   uint32_t gx, uint32_t gy, uint32_t gz) {
     VkcFrame *f = open_frame();
@@ -1291,6 +1304,7 @@ static int record(VkPipeline pipe, const VkcBind *bd, int n, const void *pc, siz
     if (!f || KC.lost || !gx || !gy || !gz) return f && !KC.lost;
     f->nops++; f->nattn += KC.kind == PK_ATTN;
     VkBuffer rd[VKC_BIND], wr[VKC_BIND]; int nr = 0, nw = 0;
+    VkDeviceSize wlo[VKC_BIND], whi[VKC_BIND];
     VkDescriptorBufferInfo bi[VKC_BIND];
     VkWriteDescriptorSet w[VKC_BIND];
     VkDescriptorSet set = alloc_set(f);
@@ -1298,14 +1312,15 @@ static int record(VkPipeline pipe, const VkcBind *bd, int n, const void *pc, siz
     for (int i = 0; i < VKC_BIND; i++) {
         if (i < n && bd[i].buf) {
             bi[i] = (VkDescriptorBufferInfo){bd[i].buf, bd[i].off, bd[i].range ? bd[i].range : VK_WHOLE_SIZE};
-            if (bd[i].written) wr[nw++] = bd[i].buf; else rd[nr++] = bd[i].buf;
+            if (bd[i].written) { wlo[nw] = bd[i].hhi ? bd[i].hlo : 0; whi[nw] = bd[i].hhi ? bd[i].hhi : ~(VkDeviceSize)0; wr[nw++] = bd[i].buf; }
+            else rd[nr++] = bd[i].buf;
         } else bi[i] = (VkDescriptorBufferInfo){KC.dummy->buf, 0, VK_WHOLE_SIZE};
         w[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
             .dstBinding = (uint32_t)i, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .pBufferInfo = &bi[i]};
     }
     vkUpdateDescriptorSets(KC.dev, VKC_BIND, w, 0, NULL);
-    hazard(f, rd, nr, wr, nw);
+    hazard_x(f, rd, nr, wr, wlo, whi, nw);
     if (KC.bound != pipe) { vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe); KC.bound = pipe; }
     vkCmdBindDescriptorSets(f->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, KC.pl, 0, 1, &set, 0, NULL);
     if (pcb) vkCmdPushConstants(f->cmd, KC.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)pcb, pc);
@@ -1338,7 +1353,8 @@ static int copy_bytes(VkcBuf *dst, size_t doff, VkcBuf *src, size_t soff, size_t
     if (doff + bytes > dst->bytes || soff + bytes > src->bytes) { fprintf(stderr, "[VK] chain: copy out of range\n"); return 0; }
     if (dst->d != g_kd || src->d != g_kd) { fprintf(stderr, "[VK] chain: a copy across devices\n"); return 0; }
     VkBuffer r = src->buf, w = dst->buf;
-    hazard(f, &r, 1, &w, 1);
+    const VkDeviceSize wl = doff, wh = doff + bytes;
+    hazard_x(f, &r, 1, &w, &wl, &wh, 1);
     f->ncopy++; f->copy_mb += bytes / 1048576.0;
     VkBufferCopy c = {soff, doff, bytes};
     vkCmdCopyBuffer(f->cmd, src->buf, dst->buf, 1, &c);
@@ -1791,7 +1807,7 @@ static VkPipeline bdg_pipe(int t, int rowWords) {
 static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
     VkBuffer tab = (VkBuffer)coli_vk_block_table_dev(g_kd);
     if (!KC.bd || !tab) return 0;
-    VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {tab, 0, 0, 0}, {y->buf, yb, 0, 1}};
+    VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {tab, 0, 0, 0}, bspan((VkcBind){y->buf, yb, 0, 1}, yb / 4, (size_t)S * ti->O)};
     x->last_frame = y->last_frame = KC.serial;
     KC.kind = PK_GEMV;
     /* a prompt's rows: the tiled GEMM, each weight decoded once for 64 rows of x; not a
@@ -1852,7 +1868,7 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
         if (take) { path = 0; while (path + 1 < KC.ngemm && S > KC.gemm_bn[path]) path++; }
     }
     VkcBind bd[4] = {{x->buf, xb, 0, 0}, {(VkBuffer)ti->wbuf, 0, 0, 0}, {(VkBuffer)ti->sbuf, 0, 0, 0},
-                     {y->buf, yb, 0, 1}};
+                     bspan((VkcBind){y->buf, yb, 0, 1}, yb / 4, (size_t)S * ti->O)};
     x->last_frame = y->last_frame = KC.serial;
     struct VkcPC pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs};
     int ok;
@@ -1973,7 +1989,11 @@ static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_
 /* ---- the chain's shaders ----------------------------------------------------------- */
 int vkc_norm(VkcBuf *x, VkcBuf *w, VkcBuf *y, const VkcNorm *p) {
     KC.kind = PK_NORM;
-    VkcBind bd[3] = {B(x, x == y), B(w, 0), B(y, 1)};
+    const size_t ys = seg_span(p->nseg, p->per_row, p->y_row, p->y_seg, p->D), xs = seg_span(p->nseg, p->per_row, p->x_row, p->x_seg, p->D);
+    VkcBind bx = B(x, x == y), by = B(y, 1);
+    if (x == y && xs && p->x_off >= 0) bx = bspan(bx, (size_t)p->x_off, xs);
+    if (ys && p->y_off >= 0) by = bspan(by, (size_t)p->y_off, ys);
+    VkcBind bd[3] = {bx, B(w, 0), by};
     uint32_t gx, gy; grid((uint64_t)p->nseg, &gx, &gy);
     return record(KC.pipe[P_NORM], bd, 3, p, sizeof *p, gx, gy, 1);
 }
@@ -4020,31 +4040,53 @@ int vkc_ink2_ready(void) { return kx_pipe(2) != VK_NULL_HANDLE; }
 /* Inkling-2-Mini's loop gate for a decode step's rows in two dispatches (chain_ink2_lgate.comp) where ink2c_loop_gate
  * took five; 0 = not taken (shapes or formats it does not take: the five instead) */
 static VkShaderModule g_lg_mod; static VkPipeline g_lg_pipe; static int g_lg_tried;
-int vkc_ink2_lgate(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D,
-                   float eps) {
+/* the shapes and formats chain_ink2_lgate.comp takes: W r x 2D, F and G D x r, bf16 (fmt 11); r of them or 0 */
+static int lg_shape(const ColiVkTensorInfo *tw, const ColiVkTensorInfo *tf, const ColiVkTensorInfo *tg, int D) {
+    const int r = tw->O;
+    if (tw->fmt != 11 || tf->fmt != 11 || tg->fmt != 11 || r < 32 || r > 256 || r % 32 || D % 2 || tw->I != 2 * D || tw->rowWords != D ||
+        tf->O != D || tg->O != D || tf->I != r || tg->I != r || tf->rowWords != r / 2 || tg->rowWords != r / 2) return 0;
+    return r;
+}
+static int lg_pipe_ok(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_VK_LGATE"); on = !(e && *e == '0'); }
-    ColiVkTensorInfo tw, tf, tg;
-    if (!on || n < 1 || n > 8 || D < 1 || D > 2304 || KC.core.coop_sg != 64 || !h || !msg || !y || !z ||
-        !vkc_tensor_info(W, &tw) || !vkc_tensor_info(F, &tf) || !vkc_tensor_info(G, &tg)) return 0;
-    const int r = tw.O;
-    if (tw.fmt != 11 || tf.fmt != 11 || tg.fmt != 11 || r < 8 || r > 256 || r % 8 || D % 2 || tw.I != 2 * D || tw.rowWords != D ||
-        tf.O != D || tg.O != D || tf.I != r || tg.I != r || tf.rowWords != r / 2 || tg.rowWords != r / 2) return 0;
-    const size_t rows = (size_t)n * D * 4;
-    if (h->bytes < rows || msg->bytes < rows || y->bytes < rows || z->bytes < (size_t)n * r * 4) return 0;
+    if (!on || KC.core.coop_sg != 64) return 0;
     if (!g_lg_tried) {
         g_lg_tried = 1;
         if ((g_lg_mod = load_module(KC.core.spv_path, "chain_ink2_lgate.spv"))) { int32_t sv[1] = {64}; g_lg_pipe = make_coop_pipe(g_lg_mod, sv, 1); }
     }
-    if (!g_lg_pipe) return 0;
+    return g_lg_pipe != VK_NULL_HANDLE;
+}
+int vkc_ink2_lgate_ok(ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D) {
+    ColiVkTensorInfo tw, tf, tg;
+    return n >= 1 && n <= 8 && D >= 1 && D <= 2304 && lg_pipe_ok() && vkc_tensor_info(W, &tw) && vkc_tensor_info(F, &tf) &&
+           vkc_tensor_info(G, &tg) && lg_shape(&tw, &tf, &tg, D);
+}
+int vkc_ink2_lgate_z(VkcBuf *h, VkcBuf *msg, VkcBuf *z, size_t z_off, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D, float eps) {
+    ColiVkTensorInfo tw, tf, tg;
+    if (!vkc_ink2_lgate_ok(W, F, G, n, D) || !vkc_tensor_info(W, &tw) || !vkc_tensor_info(F, &tf) || !vkc_tensor_info(G, &tg)) return 0;
+    const int r = tw.O;
+    if (h->bytes < (size_t)n * D * 4 || msg->bytes < (size_t)n * D * 4 || z->bytes < (z_off + (size_t)n * r) * 4) return 0;
     KC.kind = PK_EW;
-    struct { int mode, n, D, r, h_off, m_off, y_off; float eps; } pc = {0, n, D, r, 0, 0, 0, eps};
-    VkcBind w0 = {(VkBuffer)tw.wbuf, 0, 0, 0}, w1 = {(VkBuffer)tf.wbuf, 0, 0, 0}, w2 = {(VkBuffer)tg.wbuf, 0, 0, 0};
-    VkcBind a[7] = {B(h, 0), B(msg, 0), w0, w1, w2, B(z, 1), B(y, 0)};
-    if (!record(g_lg_pipe, a, 7, &pc, sizeof pc, (uint32_t)(n * r), 1, 1)) return 0;
-    pc.mode = 1;
-    VkcBind b[7] = {B(h, 0), B(msg, 0), w0, w1, w2, B(z, 0), B(y, 1)};
-    return record(g_lg_pipe, b, 7, &pc, sizeof pc, (uint32_t)(n * ((D + 255) / 256)), 1, 1);
+    struct { int mode, n, D, r, h_off, m_off, y_off; float eps; int z_off; } pc = {0, n, D, r, 0, 0, 0, eps, (int)z_off};
+    VkcBind a[7] = {B(h, 0), B(msg, 0), {(VkBuffer)tw.wbuf, 0, 0, 0}, {(VkBuffer)tf.wbuf, 0, 0, 0}, {(VkBuffer)tg.wbuf, 0, 0, 0},
+                    bspan(B(z, 1), z_off, (size_t)n * r), B(NULL, 0)};
+    return record(g_lg_pipe, a, 7, &pc, sizeof pc, (uint32_t)(n * r), 1, 1);
+}
+int vkc_ink2_lgate_y(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, size_t z_off, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D) {
+    ColiVkTensorInfo tw, tf, tg;
+    if (!vkc_ink2_lgate_ok(W, F, G, n, D) || !vkc_tensor_info(W, &tw) || !vkc_tensor_info(F, &tf) || !vkc_tensor_info(G, &tg)) return 0;
+    const int r = tw.O;
+    if (h->bytes < (size_t)n * D * 4 || msg->bytes < (size_t)n * D * 4 || y->bytes < (size_t)n * D * 4) return 0;
+    KC.kind = PK_EW;
+    struct { int mode, n, D, r, h_off, m_off, y_off; float eps; int z_off; } pc = {1, n, D, r, 0, 0, 0, 0.f, (int)z_off};
+    VkcBind b[7] = {B(h, 0), B(msg, 0), {(VkBuffer)tw.wbuf, 0, 0, 0}, {(VkBuffer)tf.wbuf, 0, 0, 0}, {(VkBuffer)tg.wbuf, 0, 0, 0},
+                    B(z, 0), bspan(B(y, 1), 0, (size_t)n * D)};
+    return record(g_lg_pipe, b, 7, &pc, sizeof pc, (uint32_t)(n * ((D + 63) / 64)), 1, 1);
+}
+int vkc_ink2_lgate(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D,
+                   float eps) {
+    return vkc_ink2_lgate_ok(W, F, G, n, D) && vkc_ink2_lgate_z(h, msg, z, 0, W, F, G, n, D, eps) && vkc_ink2_lgate_y(h, msg, y, z, 0, W, F, G, n, D);
 }
 int vkc_ink2_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcInk2Mix *p) {
     VkPipeline pipe = kx_pipe(2);
@@ -4064,7 +4106,8 @@ int vkc_ink2_clip(VkcBuf *x, VkcBuf *prm, const VkcInk2Clip *p) {
     if (p->nseg == 0) return open_frame() && !KC.lost;
     int32_t pc[12] = {1, p->nseg, p->n, p->per_row, p->x_off, p->x_row, p->has_w, 0, p->w_off, 0, 0, 0};
     memcpy(&pc[11], &p->thr, 4);
-    VkcBind bd[4] = {B(x, 1), B(NULL, 0), B(p->has_w ? prm : NULL, 0), B(NULL, 0)};
+    const size_t cs = seg_span(p->nseg, p->per_row, p->x_row, p->n, p->n);
+    VkcBind bd[4] = {cs && p->x_off >= 0 ? bspan(B(x, 1), (size_t)p->x_off, cs) : B(x, 1), B(NULL, 0), B(p->has_w ? prm : NULL, 0), B(NULL, 0)};
     uint32_t gx, gy; grid((uint64_t)p->nseg, &gx, &gy);
     return record(pipe, bd, 4, pc, sizeof pc, gx, gy, 1);
 }
@@ -4105,14 +4148,18 @@ int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
     if (p->mode == 0) {
         /* mode 0's result divided by fc (> 0 and not 1): chain_conv_seg.comp's in the same pass, else mode 2 after */
         const float fc = p->fc > 0.f ? p->fc : 1.f;
+        /* the bytes it writes, for the barriers: its rows of x and, without a verify's states (n 0), its ring's slice */
+        VkcBind bx = B(x, 1), br = B(ring, 1);
+        if (p->S >= 1 && p->C >= 1 && p->x_off >= 0 && p->x_row >= 0) bx = bspan(bx, (size_t)p->x_off, (size_t)(p->S - 1) * p->x_row + p->C);
+        if (ring && p->n == 0 && p->C >= 1 && p->CK >= 2 && p->ring_off >= 0) br = bspan(br, (size_t)p->ring_off, (size_t)p->C * (p->CK - 1));
         VkPipeline sp = p->n > 0 || p->S < 1 ? VK_NULL_HANDLE : cseg_pipe();
         if (sp) {
             int32_t sc[12] = {0, p->S, p->C, p->CK, p->x_off, p->x_row, p->w_off, p->ring_off, 0, 0, 1, 0};
             memcpy(&sc[11], &fc, 4);
-            VkcBind sb[4] = {B(x, 1), B(w, 0), B(ring, 1), B(NULL, 0)};
+            VkcBind sb[4] = {bx, B(w, 0), br, B(NULL, 0)};
             return record(sp, sb, 4, sc, sizeof sc, (uint32_t)((p->C + 31) / 32), 1, 1);
         }
-        VkcBind bd[3] = {B(x, 1), B(w, 0), B(ring, 1)};
+        VkcBind bd[3] = {bx, B(w, 0), br};
         grid(((uint64_t)p->C + 63) / 64, &gx, &gy);
         int ok = record(pipe, bd, 3, p, sizeof *p, gx, gy, 1);
         if (ok && fc != 1.f) {

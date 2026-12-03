@@ -8,6 +8,7 @@
 // mode 1: a thread an output dimension of a row, z in shared memory, F's and G's rows its own (r bf16s each, in
 // uvec4s), y written where h is read (y may be h).
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : enable
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const int SG = 64;   // the subgroup size the pipeline asks (make_coop_pipe)
@@ -20,7 +21,7 @@ layout(std430, binding = 4) readonly buffer Gb { uvec4 g4[]; };  // G's
 layout(std430, binding = 5) buffer Zb { float z[]; };            // [rows][r]
 layout(std430, binding = 6) buffer Yb { float y[]; };
 
-layout(push_constant) uniform P { int mode, n, D, r, h_off, m_off, y_off; float eps; } p;
+layout(push_constant) uniform P { int mode, n, D, r, h_off, m_off, y_off; float eps; int z_off; } p;
 
 shared float sv[2 * 2304 + 4];   // mode 0: the normalized [h; msg] (D at most 2304); mode 1: z
 shared float red[4][8];
@@ -49,26 +50,29 @@ void main() {
         if (tid == 0u) {
             float th = 0.0, tm = 0.0, ph = 0.0, pm = 0.0;
             for (uint q = 0u; q < nsg; q++) { th += red[0][q]; tm += red[1][q]; ph += red[2][q]; pm += red[3][q]; }
-            z[s * r + o] = ph / sqrt(th / float(D) + p.eps) + pm / sqrt(tm / float(D) + p.eps);
+            z[p.z_off + s * r + o] = ph / sqrt(th / float(D) + p.eps) + pm / sqrt(tm / float(D) + p.eps);
         }
     } else {
-        // a thread an output dimension: F's and G's rows (r bf16s, r / 8 uvec4s each) against z in shared memory
-        const int nb = (D + 255) / 256, s = int(gl_WorkGroupID.x) / nb, b = int(gl_WorkGroupID.x) - s * nb;
+        // four lanes an output dimension, 64 of them a workgroup: lane q of an output its r / 4 of z against F's and G's
+        // rows (r / 8 uvec4s each, the lane's r / 32 of them), the four summed by clustered adds; 9 workgroups of a thread
+        // an output took 7-8 us a gate, ~3 x the bytes' time, for want of loads in flight
+        const int nb = (D + 63) / 64, s = int(gl_WorkGroupID.x) / nb, b = int(gl_WorkGroupID.x) - s * nb;
         if (s >= p.n) return;
-        for (int k = int(tid); k < r; k += 256) sv[k] = z[s * r + k];
+        for (int k = int(tid); k < r; k += 256) sv[k] = z[p.z_off + s * r + k];
         barrier();
-        const int o = 256 * b + int(tid);
-        if (o >= D) return;
-        const int R4 = r / 8;
+        const int o = 64 * b + int(tid >> 2), q = int(tid & 3u), R4 = r / 8, per = R4 / 4;
+        const int oc = min(o, D - 1);
         float af = 0.0, ag = 0.0;
-        for (int k = 0; k < R4; k++) {
-            const uvec4 uf = f4[o * R4 + k], ug = g4[o * R4 + k];
+        for (int k = q * per; k < (q + 1) * per; k++) {
+            const uvec4 uf = f4[oc * R4 + k], ug = g4[oc * R4 + k];
             [[unroll]] for (int e = 0; e < 4; e++) {
                 const float z0 = sv[8 * k + 2 * e], z1 = sv[8 * k + 2 * e + 1];
                 af += bf_lo(uf[e]) * z0 + bf_hi(uf[e]) * z1;
                 ag += bf_lo(ug[e]) * z0 + bf_hi(ug[e]) * z1;
             }
         }
+        af = subgroupClusteredAdd(af, 4u); ag = subgroupClusteredAdd(ag, 4u);
+        if (q != 0 || o >= D) return;
         const float hv = h[p.h_off + s * D + o], mv = msg[p.m_off + s * D + o];
         y[p.y_off + s * D + o] = (1.0 - tanh(af)) * hv + tanh(ag) * mv;
     }

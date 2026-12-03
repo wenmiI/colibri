@@ -537,7 +537,7 @@ static int ink2c_bufs(Ink2Chain *ch, Model *m, int rows) {
              vkc_reserve(&ch->pblk, r * ch->maxb * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->msg[0], r * D * 4, VKC_SCRATCH) &&
              vkc_reserve(&ch->msg[1], r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->msg[2], r * D * 4, VKC_SCRATCH) &&
              vkc_reserve(&ch->msg[3], r * D * 4, VKC_SCRATCH) && vkc_reserve(&ch->hn2, r * 2 * D * 4, VKC_SCRATCH) &&
-             vkc_reserve(&ch->lz, r * (size_t)c->loop_r * 4, VKC_SCRATCH) && vkc_reserve(&ch->lf, r * D * 4, VKC_SCRATCH) &&
+             vkc_reserve(&ch->lz, 4 * r * (size_t)c->loop_r * 4, VKC_SCRATCH) && vkc_reserve(&ch->lf, r * D * 4, VKC_SCRATCH) &&
              vkc_reserve(&ch->lgv, r * D * 4, VKC_SCRATCH)));
 }
 /* Prompt rows per chunk (vkc_chunk_rows): the scratch a row, and the routed experts' outputs. */
@@ -1181,6 +1181,25 @@ static int ink2c_loop_gate(Ink2Chain *ch, Model *m, int i, int g, VkcBuf *h, Vkc
            vkc_matmul(t[2], ch->lz, 0, ch->lgv, 0, n) && vkc_ew(y, ch->lf, ch->lgv, h, ch->msg[g], &mix);
 }
 
+/* a loop pass's k, v and q gates (ik -> hk, iv -> hv, iq -> hq in place) for a decode step's rows: the three z side by
+ * side (each its own slice of lz), then k's and v's y, then q's (it writes what they read), three barriers where three
+ * gates in turn took six; 0 = not taken (the three ink2c_loop_gate instead) */
+static int ink2c_loop_gates3(Ink2Chain *ch, Model *m, int i, VkcBuf *ik, VkcBuf *iv, VkcBuf *iq, int n) {
+    Cfg *c = &m->c; const int D = c->hidden, r = c->loop_r;
+    if (n > 8) return 0;
+    for (int g = 0; g < 3; g++) { ColiVkTensor **t = &ch->t_lg[((size_t)i * 4 + g) * 3]; if (!vkc_ink2_lgate_ok(t[0], t[1], t[2], n, D)) return 0; }
+    const int gs[3] = {1, 2, 0}; VkcBuf *hs[3] = {ik, iv, iq}, *ys[3] = {ch->hk, ch->hv, ch->hq};
+    for (int k = 0; k < 3; k++) {
+        ColiVkTensor **t = &ch->t_lg[((size_t)i * 4 + gs[k]) * 3];
+        if (!vkc_ink2_lgate_z(hs[k], ch->msg[gs[k]], ch->lz, (size_t)k * n * r, t[0], t[1], t[2], n, D, c->eps)) return -1;
+    }
+    for (int k = 0; k < 3; k++) {
+        ColiVkTensor **t = &ch->t_lg[((size_t)i * 4 + gs[k]) * 3];
+        if (!vkc_ink2_lgate_y(hs[k], ch->msg[gs[k]], ys[k], ch->lz, (size_t)k * n * r, t[0], t[1], t[2], n, D)) return -1;
+    }
+    return 1;
+}
+
 /* ---- the routed experts in the frame (vk_dmoe.h) ---- */
 /* the step's table and buffers, 1 when a layer of it may run its experts here: not with TOPP (its
  * kept ranks are the host's), ROUTE_TRACE, or shared experts (Inkling's first, not Inkling-2) */
@@ -1346,8 +1365,9 @@ static int ink2c_forward_in(Model *m, float *xh, int S, int pos_base, int want_x
                 iq = ch->hq; ik = local ? ch->hq : ch->hk; iv = local ? ch->hq : ch->hv;
             }
             if (ok && msg) {   /* each input gated with its message (a sliding layer's one mix three ways), q last: in place */
-                ok = ink2c_loop_gate(ch, m, i, 1, ik, ch->hk, n) && ink2c_loop_gate(ch, m, i, 2, iv, ch->hv, n) &&
-                     ink2c_loop_gate(ch, m, i, 0, iq, ch->hq, n);
+                const int g3 = ink2c_loop_gates3(ch, m, i, ik, iv, iq, n);
+                ok = g3 > 0 || (g3 == 0 && ink2c_loop_gate(ch, m, i, 1, ik, ch->hk, n) && ink2c_loop_gate(ch, m, i, 2, iv, ch->hv, n) &&
+                                ink2c_loop_gate(ch, m, i, 0, iq, ch->hq, n));
                 iq = ch->hq; ik = ch->hk; iv = ch->hv;
             }
             const int sep = !local || msg;

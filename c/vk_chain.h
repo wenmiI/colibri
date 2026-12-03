@@ -489,6 +489,11 @@ int  vkc_moe_q4(int on);
  * caller's own ops. COLI_VK_LGATE=0: never. */
 int  vkc_ink2_lgate(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D,
                     float eps);
+/* the same in its two halves, z at z_off floats of z (several gates' z side by side run their halves side by side):
+ * whether the gate takes them, z, then y */
+int  vkc_ink2_lgate_ok(ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D);
+int  vkc_ink2_lgate_z(VkcBuf *h, VkcBuf *msg, VkcBuf *z, size_t z_off, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D, float eps);
+int  vkc_ink2_lgate_y(VkcBuf *h, VkcBuf *msg, VkcBuf *y, VkcBuf *z, size_t z_off, ColiVkTensor *W, ColiVkTensor *F, ColiVkTensor *G, int n, int D);
 int  vkc_relattn_t_ready(void);
 /* The attention split at a position (the K/V past the device's mirror, inkling2_chain.h): with tmin > 0 the next
  * vkc_relattn calls read only positions tmin.. of the ring (chain_relattn_coop5.comp; others decline, so a split step
