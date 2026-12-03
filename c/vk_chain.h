@@ -484,6 +484,8 @@ int  vkc_relattn_t(int on);
 int  vkc_moe_nv(int on);
 /* COLI_VK_MOE_Q4 (on): a decode step's IQ4_XS gate/up experts with IQ4_NL, Q5_1 or IQ4_XS down on chain_moe_q4.comp */
 int  vkc_moe_q4(int on);
+/* vkc_sconv's mode 0 and y = r + its result in one dispatch (chain_conv_seg.comp; COLI_VK_CONV_ADD=0 off); 0 = not taken */
+int  vkc_sconv_add(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p, VkcBuf *r, VkcBuf *y);
 /* Inkling-2-Mini's loop gate for up to 8 rows in two dispatches (chain_ink2_lgate.comp): z = W [unorm(h); unorm(msg)],
  * y = (1 - tanh(F z)) h + tanh(G z) msg; W r x 2D, F and G D x r, bf16 (fmt 11); y may be h. 0 = not taken: the
  * caller's own ops. COLI_VK_LGATE=0: never. */

@@ -4129,7 +4129,7 @@ int vkc_ink2_dconv(VkcBuf *x, VkcBuf *dyn, VkcBuf *prm, VkcBuf *ring, const VkcI
     if (p->S == 0) return open_frame() && !KC.lost;
     VkPipeline sp = p->snap > 0 ? VK_NULL_HANDLE : cseg_pipe();
     if (sp) {
-        int32_t sc[12] = {1, p->S, p->C, p->K, p->x_off, p->x_row, p->st_off, p->ring_off, p->d_off, p->d_row, p->hd, 0};
+        int32_t sc[15] = {1, p->S, p->C, p->K, p->x_off, p->x_row, p->st_off, p->ring_off, p->d_off, p->d_row, p->hd, 0, 0, 0, 0};
         memcpy(&sc[11], &p->fc, 4);
         VkcBind sb[4] = {B(x, 1), B(prm, 0), B(ring, 1), B(dyn, 0)};
         return record(sp, sb, 4, sc, sizeof sc, (uint32_t)((p->C + 31) / 32), 1, 1);
@@ -4139,6 +4139,23 @@ int vkc_ink2_dconv(VkcBuf *x, VkcBuf *dyn, VkcBuf *prm, VkcBuf *ring, const VkcI
     VkcBind bd[4] = {B(x, 1), B(dyn, 0), B(prm, 0), B(ring, 1)};
     uint32_t gx, gy; grid(((uint64_t)p->C + 255) / 256, &gx, &gy);
     return record(pipe, bd, 4, pc, sizeof pc, gx, gy, 1);
+}
+/* vkc_sconv's mode 0 on chain_conv_seg.comp with its residual add: y[s][c] = r[s][c] + the result (r and y at offset 0, x's
+ * rows), the ADD's dispatch and its barrier less where a layer adds a convolution's output to its stream. 0 = not taken
+ * (a verify's states, no conv_seg): the caller's convolution and ADD instead */
+int vkc_sconv_add(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p, VkcBuf *r, VkcBuf *y) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_CONV_ADD"); on = !(e && *e == '0'); }
+    VkPipeline sp = on && p->mode == 0 && p->n == 0 && p->S >= 1 && p->CK >= 1 && p->CK <= 9 && r && y && x != r && x != y && r != y ? cseg_pipe() : VK_NULL_HANDLE;
+    if (!sp || p->x_off != 0 || r->bytes < (size_t)p->S * p->x_row * 4 || y->bytes < (size_t)p->S * p->x_row * 4) return 0;
+    KC.kind = PK_DNCONV;
+    const float fc = p->fc > 0.f ? p->fc : 1.f;
+    int32_t sc[15] = {0, p->S, p->C, p->CK, p->x_off, p->x_row, p->w_off, p->ring_off, 0, 0, 1, 0, 1, 0, 0};
+    memcpy(&sc[11], &fc, 4);
+    VkcBind sb[6] = {bspan(B(x, 1), 0, (size_t)(p->S - 1) * p->x_row + p->C), B(w, 0),
+                     ring ? bspan(B(ring, 1), (size_t)p->ring_off, (size_t)p->C * (p->CK - 1)) : B(NULL, 0), B(NULL, 0),
+                     B(r, 0), bspan(B(y, 1), 0, (size_t)(p->S - 1) * p->x_row + p->C)};
+    return record(sp, sb, 6, sc, sizeof sc, (uint32_t)((p->C + 31) / 32), 1, 1);
 }
 int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
     VkPipeline pipe = kx_pipe(0);
@@ -4154,7 +4171,7 @@ int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
         if (ring && p->n == 0 && p->C >= 1 && p->CK >= 2 && p->ring_off >= 0) br = bspan(br, (size_t)p->ring_off, (size_t)p->C * (p->CK - 1));
         VkPipeline sp = p->n > 0 || p->S < 1 ? VK_NULL_HANDLE : cseg_pipe();
         if (sp) {
-            int32_t sc[12] = {0, p->S, p->C, p->CK, p->x_off, p->x_row, p->w_off, p->ring_off, 0, 0, 1, 0};
+            int32_t sc[15] = {0, p->S, p->C, p->CK, p->x_off, p->x_row, p->w_off, p->ring_off, 0, 0, 1, 0, 0, 0, 0};
             memcpy(&sc[11], &fc, 4);
             VkcBind sb[4] = {bx, B(w, 0), br, B(NULL, 0)};
             return record(sp, sb, 4, sc, sizeof sc, (uint32_t)((p->C + 31) / 32), 1, 1);

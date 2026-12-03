@@ -22,10 +22,13 @@ layout(std430, binding = 0) buffer XB { float x[]; };
 layout(std430, binding = 1) readonly buffer WB { float w[]; };    // mode 0's taps, mode 1's static ones (prm)
 layout(std430, binding = 2) buffer RB { float ring[]; };
 layout(std430, binding = 3) readonly buffer DB { float dyn[]; };  // mode 1: the rows' own taps
+layout(std430, binding = 4) readonly buffer AB { float radd[]; };  // add: the residual
+layout(std430, binding = 5) writeonly buffer YB { float yadd[]; }; // add: y = residual + the result
 
 layout(push_constant) uniform P {
     int mode, S, C, K, x_off, x_row, w_off, ring_off, d_off, d_row, hd;
     float fc;
+    int add, r_off, y_off;   // add: also y[y_off + s*x_row + c] = radd[r_off + s*x_row + c] + the result (an ADD's dispatch less)
 } p;
 
 void main() {
@@ -59,7 +62,9 @@ void main() {
             [[unroll]] for (int lag = 1; lag < 9; lag++)
                 if (lag < p.K) acc += hist[nh - lag] * (w[p.w_off + lag * p.C + c] + dyn[db + lag]);
         }
-        x[xi] = (acc + cur) / p.fc;
+        const float v = (acc + cur) / p.fc;
+        x[xi] = v;
+        if (p.add != 0) yadd[p.y_off + s * p.x_row + c] = radd[p.r_off + s * p.x_row + c] + v;
         [[unroll]] for (int k = 0; k < 7; k++) if (k + 1 < nh) hist[k] = hist[k + 1];
         [[unroll]] for (int k = 0; k < 8; k++) if (k == nh - 1) hist[k] = cur;
     }

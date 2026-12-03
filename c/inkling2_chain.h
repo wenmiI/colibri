@@ -901,6 +901,12 @@ static int ink2c_norm(VkcBuf *x, VkcBuf *w, size_t wo, VkcBuf *y, int rows, int 
 }
 /* a static short convolution through bank `bank` and its scale: (conv + input) / sqrt(K + 1);
  * the taps of weight layer i, the state of state layer v */
+/* ink2c_sconv on x (offset 0), then y = r + x, in one dispatch where it can (vkc_sconv_add); 0 = not taken */
+static int ink2c_sconv_add(Ink2Chain *ch, VkcBuf *x, int n, int C, int bank, int i, int v, const Cfg *c, VkcBuf *r, VkcBuf *y) {
+    VkcSconv p = {0, n, C, c->conv_k, 0, C, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], ch->snap,
+                  (float)sqrt((double)(c->conv_k + 1))};
+    return vkc_sconv_add(x, ch->prm, ch->rings, &p, r, y);
+}
 static int ink2c_sconv(Ink2Chain *ch, VkcBuf *x, size_t xo, int n, int C, int bank, int i, int v, const Cfg *c) {
     /* the convolution, then the division by sqrt(K + 1) (vkc_sconv: in one pass where it can) */
     VkcSconv p = {0, n, C, c->conv_k, (int)xo, C, (int)ch->o_cw[bank][i], (int)ch->o_csd[(size_t)bank * ch->NS + v], ch->snap,
@@ -1154,8 +1160,9 @@ static int ink2c_join(Ink2Chain *ch, Model *m, int i, int v, int n, VkcBuf *rout
     Cfg *c = &m->c; int D = c->hidden;
     VkcEw add = {VKC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
     VkcBuf *mo = routed == ch->routed ? ch->mo : routed;
-    return (mo == routed || vkc_copy(ch->mo, 0, routed, 0, (size_t)n * D)) && ink2c_sconv(ch, mo, 0, n, D, 3, i, v, c) &&
-           vkc_ew(ch->x, ch->res, mo, NULL, NULL, &add);
+    if (!(mo == routed || vkc_copy(ch->mo, 0, routed, 0, (size_t)n * D))) return 0;
+    if (ink2c_sconv_add(ch, mo, n, D, 3, i, v, c, ch->res, ch->x)) return 1;   /* x = res + sconv(mo), one dispatch */
+    return ink2c_sconv(ch, mo, 0, n, D, 3, i, v, c) && vkc_ew(ch->x, ch->res, mo, NULL, NULL, &add);
 }
 /* the residual mix of the nb block states (of blk: ch->blk, or a loop pass's pblk) and `part` into y
  * with query q (at qo in prm) */
@@ -1371,6 +1378,7 @@ static int ink2c_forward_in(Model *m, float *xh, int S, int pos_base, int want_x
                 iq = ch->hq; ik = ch->hk; iv = ch->hv;
             }
             const int sep = !local || msg;
+            int added = 0;   /* the attention's output already added to the stream (ink2c_sconv_add) */
             ok = ok && ink2c_norm(iq, ch->prm, ch->o_n1[i], ch->nq, n, D, c->eps);
             if (sep) ok = ok && ink2c_norm(ik, ch->prm, local ? ch->o_n1[i] : ch->o_n2[i], ch->nk, n, D, c->eps) &&
                               ink2c_norm(iv, ch->prm, local ? ch->o_n1[i] : ch->o_n3[i], ch->nv, n, D, c->eps);
@@ -1379,8 +1387,10 @@ static int ink2c_forward_in(Model *m, float *xh, int S, int pos_base, int want_x
                 const size_t reg = (size_t)2 * ch->kvl_rows * ch->kvo_max;
                 if (dl) ink2c_kv_wait(v);
                 ok = ok && (dl ? ink2c_attention(ch, m, i, v, sep, n, pb, ch->kvl, (size_t)v * reg, reg / 2)
-                               : ink2c_attention(ch, m, i, v, sep, n, pb, ch->kvd, 0, (size_t)R * ch->kvo_max)) &&
-                     ink2c_sconv(ch, ch->a, 0, n, D, 2, i, v, c);
+                               : ink2c_attention(ch, m, i, v, sep, n, pb, ch->kvd, 0, (size_t)R * ch->kvo_max));
+                /* off a block boundary the output adds to the stream: res = x + sconv(a), one dispatch where it can */
+                added = ok && i % blkn != 0 && ink2c_sconv_add(ch, ch->a, n, D, 2, i, v, c, ch->x, ch->res);
+                ok = ok && (added || ink2c_sconv(ch, ch->a, 0, n, D, 2, i, v, c));
             }
             /* a block boundary keeps this layer's input stream as a block state and starts the
              * stream over from the attention's output; elsewhere the output adds to it */
@@ -1391,7 +1401,7 @@ static int ink2c_forward_in(Model *m, float *xh, int S, int pos_base, int want_x
                 ok = vkc_copy_regions(ch->blk, ch->x, rg, n) && vkc_copy(ch->res, 0, ch->a, 0, (size_t)n * D);
                 free(rg);
                 B++;
-            } else if (ok) {
+            } else if (ok && !added) {
                 VkcEw add = {VKC_EW_ADD, n * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
                 ok = vkc_ew(ch->res, ch->x, ch->a, NULL, NULL, &add);
             }
